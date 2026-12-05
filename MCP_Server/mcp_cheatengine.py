@@ -246,6 +246,8 @@ RETRY_SAFE_METHODS = frozenset({
     "read_pointer_chain",
     "checksum_memory",
     "get_scan_results",
+    "poll_mem_scan",
+    "scan_objects",
     "aob_scan",
     "pattern_scan",
     "search_string",
@@ -266,7 +268,28 @@ RETRY_SAFE_METHODS = frozenset({
 
 def _clamp_int(value, low: int, high: int) -> int:
     """Convert value to int and clamp it into [low, high]."""
+    if isinstance(value, bool):
+        raise ValueError(f"Expected integer, got bool: {value!r}")
     return min(max(int(value), low), high)
+
+
+def _clamp_min_int(value, low: int) -> int:
+    """Convert value to int (rejecting bool) and clamp to >= low with no upper cap."""
+    if isinstance(value, bool):
+        raise ValueError(f"Expected integer, got bool: {value!r}")
+    return max(int(value), low)
+
+
+def _validate_alignment(alignment: int | None, allow_none: bool = True) -> int | None:
+    if alignment is None:
+        if allow_none:
+            return None
+        raise ValueError("alignment must be one of 1, 2, 4, 8, 16")
+    if isinstance(alignment, bool) or not isinstance(alignment, int):
+        raise ValueError(f"alignment must be an integer in (1, 2, 4, 8, 16), got {alignment!r}")
+    if alignment not in (1, 2, 4, 8, 16):
+        raise ValueError(f"alignment must be one of 1, 2, 4, 8, 16 (got {alignment})")
+    return alignment
 
 
 def _clamp_scan_budget(value, default=MAX_SCAN_BUDGET):
@@ -914,13 +937,267 @@ def scan_all(
     return format_result(ce_client.send_command("scan_all", params))
 
 @threaded_tool()
-def get_scan_results(max: int = 100) -> str:
-    """Get results from the last 'scan_all' operation. Use 'max' to limit output."""
-    return format_result(ce_client.send_command("get_scan_results", {"max": _clamp_int(max, 1, 10000)}))
+def get_scan_results(
+    max: int = 100,
+    offset: int = 0,
+    force_initialize: bool = False,
+    auto_init_limit: int = 500000,
+    time_budget_ms: int = 3000,
+) -> str:
+    """Get paginated results from the last 'scan_all' or 'start_mem_scan' operation.
+
+    Use 'offset' and 'max' to paginate large FoundLists safely under 'time_budget_ms'.
+    If a native MemScan matched more than 'auto_init_limit' results, narrow with
+    'next_scan' first or pass force_initialize=True to explicitly materialize FoundList.
+    """
+    return format_result(ce_client.send_command("get_scan_results", {
+        "max": _clamp_int(max, 1, 10000),
+        "offset": _clamp_min_int(offset, 0),
+        "force_initialize": bool(force_initialize),
+        "auto_init_limit": _clamp_int(auto_init_limit, 0, 5000000),
+        "time_budget_ms": _clamp_int(time_budget_ms, 100, 10000),
+    }))
+
+
 @threaded_tool()
-def next_scan(value: str | int | float, scan_type: str = "exact") -> str:
-    """Next scan to filter results. Types: exact, increased, decreased, changed, unchanged, bigger, smaller."""
-    return format_result(ce_client.send_command("next_scan", {"value": value, "scan_type": scan_type}))
+def next_scan(
+    value: str | int | float | None = None,
+    scan_type: str = "exact",
+    value2: str | int | float | None = None,
+    hex: bool = False,
+    wait_ms: int = 2000,
+    auto_init_limit: int = 500000,
+    force_initialize: bool = False,
+    timeout_ms: int = 30000,
+) -> str:
+    """Filter active MemScan results.
+
+    scan_type: exact, increased, decreased, changed, unchanged, bigger, smaller, between.
+    Pass value=None for changed/unchanged/increased/decreased, and value2 for between.
+    When refining a full-process start_mem_scan, runs asynchronously using wait_ms and
+    returns status='running' if still in progress so CE stays responsive.
+    """
+    params: dict = {
+        "scan_type": scan_type,
+        "hex": bool(hex),
+        "wait_ms": _clamp_int(wait_ms, 0, 10000),
+        "auto_init_limit": _clamp_int(auto_init_limit, 0, 5000000),
+        "force_initialize": bool(force_initialize),
+    }
+    if value is not None:
+        params["value"] = value
+    if value2 is not None:
+        params["value2"] = value2
+    return format_result(ce_client.send_command(
+        "next_scan",
+        params,
+        timeout_ms=_clamp_int(timeout_ms, 1000, 60000),
+        max_retries=1,
+    ))
+
+
+@threaded_tool()
+def start_mem_scan(
+    value: str | int | float | None = None,
+    type: str = "dword",
+    scan_option: str = "exact",
+    value2: str | int | float | None = None,
+    protection: str = "+W-C",
+    start_address: str = "",
+    end_address: str = "",
+    size: int = 0,
+    alignment: int | None = None,
+    hex: bool = False,
+    case_sensitive: bool = False,
+    only_one: bool = False,
+    mem_private: bool | None = None,
+    mem_image: bool | None = None,
+    mem_mapped: bool | None = None,
+    wait_ms: int = 2000,
+    auto_init_limit: int = 500000,
+    force_initialize: bool = False,
+    replace: bool = False,
+    timeout_ms: int = 30000,
+) -> str:
+    """Start a full-process native multi-threaded Cheat Engine MemScan without freezing CE.
+
+    Ideal for scanning gigabytes of memory or millions of object pointers (e.g., all
+    instances of a known vtable pointer with type='qword', alignment=8). Waits up to
+    wait_ms while pumping CE's UI queue; if still running, returns status='running'
+    with progress counters so you can call poll_mem_scan or cancel_mem_scan.
+    """
+    valid_align = _validate_alignment(alignment, allow_none=True)
+    params: dict = {
+        "type": type,
+        "scan_option": scan_option,
+        "protection": protection,
+        "hex": bool(hex),
+        "case_sensitive": bool(case_sensitive),
+        "only_one": bool(only_one),
+        "wait_ms": _clamp_int(wait_ms, 0, 10000),
+        "auto_init_limit": _clamp_int(auto_init_limit, 0, 5000000),
+        "force_initialize": bool(force_initialize),
+        "replace": bool(replace),
+    }
+    if value is not None:
+        params["value"] = value
+    if value2 is not None:
+        params["value2"] = value2
+    if start_address:
+        params["start_address"] = start_address
+    if end_address:
+        params["end_address"] = end_address
+    if size:
+        params["size"] = _clamp_int(size, 1, 0x7FFFFFFFFFFF)
+    if valid_align is not None:
+        params["alignment"] = valid_align
+    if mem_private is not None:
+        params["mem_private"] = bool(mem_private)
+    if mem_image is not None:
+        params["mem_image"] = bool(mem_image)
+    if mem_mapped is not None:
+        params["mem_mapped"] = bool(mem_mapped)
+    return format_result(ce_client.send_command(
+        "start_mem_scan",
+        params,
+        timeout_ms=_clamp_int(timeout_ms, 1000, 60000),
+        max_retries=1,
+    ))
+
+
+@threaded_tool()
+def poll_mem_scan(
+    wait_ms: int = 0,
+    force_initialize: bool = False,
+    auto_init_limit: int = 500000,
+    timeout_ms: int = 30000,
+) -> str:
+    """Poll the background MemScan started by start_mem_scan without blocking CE.
+
+    Returns status='running' (with progress percent and results_found), 'done', or 'idle'.
+    """
+    params = {
+        "wait_ms": _clamp_int(wait_ms, 0, 10000),
+        "force_initialize": bool(force_initialize),
+        "auto_init_limit": _clamp_int(auto_init_limit, 0, 5000000),
+    }
+    return format_result(ce_client.send_command(
+        "poll_mem_scan",
+        params,
+        timeout_ms=_clamp_int(timeout_ms, 1000, 60000),
+        max_retries=1,
+    ))
+
+
+@threaded_tool()
+def cancel_mem_scan() -> str:
+    """Safely cancel or release any active or retained MemScan/FoundList without freezing CE."""
+    return format_result(ce_client.send_command("cancel_mem_scan", max_retries=1))
+
+
+@threaded_tool()
+def scan_objects(
+    mode: str = "table",
+    table_address: str = "",
+    chunks_address: str = "",
+    count: int = 0,
+    chunk_elements: int = 65536,
+    stride: int = 0,
+    pointer_offset: int = 0,
+    deref: bool | None = None,
+    base_offset: int = 0,
+    addresses: list[str] | None = None,
+    start_address: str = "",
+    size: int = 0,
+    protection: str = "+W",
+    alignment: int | None = None,
+    max_windows: int = 16,
+    window_size: int = 1048576,
+    cursor: int | str | None = None,
+    vtable_offset: int = 0,
+    vtable_values: list[str] | None = None,
+    rtti_contains: str = "",
+    rtti_exact: str = "",
+    include_rtti: bool = False,
+    filters: list[dict] | None = None,
+    extract: list[dict] | None = None,
+    limit: int = 100,
+    max_entries: int = 500000,
+    time_budget_ms: int = 1500,
+    refresh: bool = False,
+    refresh_modules: bool = False,
+    timeout_ms: int = 30000,
+) -> str:
+    """High-throughput anti-freeze object scanner built for millions of objects.
+
+    Runs inside CE using bulk 128-256 KB reads, cached vtable->RTTI resolution,
+    module-range vtable pre-filtering, throttled UI pumping, and strict time_budget_ms
+    with resumable next_cursor pagination so scanning millions of entries never freezes CE.
+
+    Modes:
+    - 'table': Flat or strided pointer/inline struct array at table_address (count, stride, pointer_offset, deref).
+    - 'chunked_table': 2-level chunked array like Unreal FUObjectArray/GObjects (chunks_address, count, chunk_elements, stride).
+    - 'foundlist': Filter native MemScan/FoundList results with optional base_offset and deref.
+    - 'memory': Full-heap aligned vtable/RTTI/field scan across readable/writable regions (requires at least one constraint).
+    - 'addresses': Batch filter and field extraction over up to 10,000 explicit addresses.
+
+    Filter item format: {"offset": 0x10, "type": "dword|int32|float|double|qword|pointer|string|wstring|byte|word",
+    "op": "eq|ne|lt|le|gt|ge|between|in|mask_eq|contains|prefix|valid_ptr", "value": ..., "value2": ..., "values": [...], "mask": ...}.
+    Extract item format: {"name": "hp", "offset": 0x10, "type": "float"}.
+    """
+    valid_align = _validate_alignment(alignment, allow_none=True)
+    params: dict = {
+        "mode": mode,
+        "chunk_elements": _clamp_int(chunk_elements, 1, 1048576),
+        "pointer_offset": _clamp_int(pointer_offset, 0, 65536),
+        "base_offset": _clamp_int(base_offset, -16777216, 16777216),
+        "protection": protection,
+        "max_windows": _clamp_int(max_windows, 1, 256),
+        "window_size": _clamp_int(window_size, 4096, 4194304),
+        "vtable_offset": _clamp_int(vtable_offset, -65536, 65536),
+        "include_rtti": bool(include_rtti),
+        "limit": _clamp_int(limit, 1, 2000),
+        "max_entries": _clamp_int(max_entries, 1, 5000000),
+        "time_budget_ms": _clamp_int(time_budget_ms, 100, 10000),
+        "refresh": bool(refresh),
+        "refresh_modules": bool(refresh_modules),
+    }
+    if table_address:
+        params["table_address"] = table_address
+    if chunks_address:
+        params["chunks_address"] = chunks_address
+    if count:
+        params["count"] = _clamp_int(count, 1, 10000000)
+    if stride:
+        params["stride"] = _clamp_int(stride, 1, 65536)
+    if deref is not None:
+        params["deref"] = bool(deref)
+    if addresses is not None:
+        params["addresses"] = addresses
+    if start_address:
+        params["start_address"] = start_address
+    if size:
+        params["size"] = _clamp_int(size, 1, 16777216)
+    if valid_align is not None:
+        params["alignment"] = valid_align
+    if cursor is not None and cursor != "":
+        params["cursor"] = cursor
+    if vtable_values is not None:
+        params["vtable_values"] = vtable_values
+    if rtti_contains:
+        params["rtti_contains"] = rtti_contains
+    if rtti_exact:
+        params["rtti_exact"] = rtti_exact
+    if filters is not None:
+        params["filters"] = filters
+    if extract is not None:
+        params["extract"] = extract
+    return format_result(ce_client.send_command(
+        "scan_objects",
+        params,
+        timeout_ms=_clamp_int(timeout_ms, 1000, 60000),
+        max_retries=1,
+    ))
 
 @threaded_tool()
 def write_integer(address: str, value: int | float, type: str = "dword") -> str:
@@ -949,6 +1226,7 @@ def aob_scan(
     time_budget_ms: int = 1500,
     max_windows: int = 1,
     allow_unsafe_global: bool = False,
+    alignment: int = 1,
     timeout_ms: int = 30000,
 ) -> str:
     """Scan for an Array of Bytes (AOB) pattern, e.g. "48 8B 05 ?? ?? ?? ??".
@@ -956,22 +1234,25 @@ def aob_scan(
     Each window covers up to 200,000 addresses. Raise max_windows (up to 64) to walk
     several consecutive regions in one call instead of following next_start_address
     manually; the time budget still bounds the whole call. Low-entropy patterns are
-    refused for unbounded scans unless allow_unsafe_global=True.
+    refused for unbounded scans unless allow_unsafe_global=True. Set alignment
+    (1, 2, 4, 8, or 16) to restrict matches to aligned addresses.
     """
     max_size = MAX_SCAN_BUDGET
+    valid_align = _validate_alignment(alignment, allow_none=False)
     params = {
         "pattern": pattern,
         "protection": protection,
-        "limit": min(max(int(limit), 1), 1000),
-        "time_budget_ms": min(max(int(time_budget_ms), 100), 10000),
-        "max_windows": min(max(int(max_windows), 1), 64),
+        "limit": _clamp_int(limit, 1, 1000),
+        "time_budget_ms": _clamp_int(time_budget_ms, 100, 10000),
+        "max_windows": _clamp_int(max_windows, 1, 64),
         "allow_unsafe_global": bool(allow_unsafe_global),
+        "alignment": valid_align,
     }
     if start_address:
         params["start_address"] = start_address
     if size:
-        params["size"] = min(max(int(size), 1), max_size)
-    return format_result(ce_client.send_command("aob_scan", params, timeout_ms=min(max(int(timeout_ms), 1000), 60000), max_retries=1))
+        params["size"] = _clamp_int(size, 1, max_size)
+    return format_result(ce_client.send_command("aob_scan", params, timeout_ms=_clamp_int(timeout_ms, 1000, 60000), max_retries=1))
 @threaded_tool()
 def search_string(
     string: str,
@@ -1254,9 +1535,20 @@ def poll_dbvm_watch(address: str, max_results: int = 1000, clear: bool = True) -
 # --- SCRIPTING & CONTROL ---
 
 @threaded_tool()
-def evaluate_lua(code: str, structured: bool = False) -> str:
-    """Execute arbitrary Lua code in Cheat Engine. Set structured=True to preserve table results."""
-    return format_result(ce_client.send_command("evaluate_lua", {"code": code, "serialize_result": structured}))
+def evaluate_lua(code: str, structured: bool = False, time_budget_ms: int = 30000) -> str:
+    """Execute arbitrary Lua code in Cheat Engine with an anti-freeze watchdog.
+
+    Set structured=True to preserve table results. time_budget_ms (default 30000,
+    0 disables the watchdog, max 300000) pumps CE UI messages periodically and
+    aborts runaway loops cleanly instead of freezing Cheat Engine.
+    """
+    budget = _clamp_int(time_budget_ms, 0, 300000)
+    req_timeout = max(CE_READ_TIMEOUT_MS, budget + 10000) if budget > 0 else None
+    return format_result(ce_client.send_command(
+        "evaluate_lua",
+        {"code": code, "serialize_result": structured, "time_budget_ms": budget},
+        timeout_ms=req_timeout,
+    ))
 
 @threaded_tool()
 def auto_assemble(script: str = "", id: str = "last", disable: bool = False) -> str:
@@ -1274,10 +1566,21 @@ def auto_assemble(script: str = "", id: str = "last", disable: bool = False) -> 
     return format_result(ce_client.send_command("auto_assemble", params))
 
 @threaded_tool()
-def evaluate_lua_file(file_path: str, encoding: str = "auto", structured: bool = False) -> str:
-    """Load Lua code from a local file and execute it in Cheat Engine."""
+def evaluate_lua_file(
+    file_path: str,
+    encoding: str = "auto",
+    structured: bool = False,
+    time_budget_ms: int = 30000,
+) -> str:
+    """Load Lua code from a local file and execute it in Cheat Engine with an anti-freeze watchdog."""
+    budget = _clamp_int(time_budget_ms, 0, 300000)
+    req_timeout = max(CE_READ_TIMEOUT_MS, budget + 10000) if budget > 0 else None
     code, used_encoding, resolved_path = _read_text_file_robust(file_path, encoding)
-    result = ce_client.send_command("evaluate_lua", {"code": code, "serialize_result": structured})
+    result = ce_client.send_command(
+        "evaluate_lua",
+        {"code": code, "serialize_result": structured, "time_budget_ms": budget},
+        timeout_ms=req_timeout,
+    )
     return format_result(_attach_source_metadata(result, resolved_path, used_encoding, len(code)))
 
 @threaded_tool()

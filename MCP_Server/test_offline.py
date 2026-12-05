@@ -546,13 +546,13 @@ def test_dispatcher():
     state["workerGeneration"] = 10
     check("global dispatcher is published",
           rt.globals()["__CE_MCP_BRIDGE_DISPATCHER"] is not None and
-          state["dispatcherVersion"] == "11.6.3")
+          state["dispatcherVersion"] == "11.7.0")
     reload_src = open(BRIDGE, encoding="utf-8").read()
     reload_chunk = rt.eval("load")(reload_src, "bridge_hot_reload")
     reload_chunk()
     check("full script hot reload preserves live worker",
           state["workerGeneration"] == 10 and
-          state["dispatcherVersion"] == "11.6.3")
+          state["dispatcherVersion"] == "11.7.0")
 
     state["workerPipeName"] = "CE_MCP_Bridge_other"
     incompatible_reload_chunk = rt.eval("load")(reload_src, "bridge_pipe_change")
@@ -578,7 +578,7 @@ def test_dispatcher():
     check("fresh worker enables hot reload",
           rt.globals()["StartMCPBridge"](False) is True and
           state["workerGeneration"] == 11 and
-          state["workerVersion"] == "11.6.3" and
+          state["workerVersion"] == "11.7.0" and
           state["workerHotReload"] is True and
           state["workerPipeName"] == "CE_MCP_Bridge_v99")
 
@@ -1694,6 +1694,768 @@ def test_bridge_hardening_regressions():
     rt_cx.globals()["CE_MCP_AUTH_TOKEN"] = None
 
 
+def test_large_object_scan_and_async_memscan():
+    section("[v11.7] scan_objects: table, chunked_table, foundlist, addresses, memory")
+    execute, rt = build_runtime()
+    req_id = [0]
+
+    def call(method, params=None):
+        req_id[0] += 1
+        req = {"jsonrpc": "2.0", "method": method, "params": params or {}, "id": req_id[0]}
+        return json.loads(execute(json.dumps(req)))["result"]
+
+    # Build a synthetic 64-bit process memory map with:
+    # - Module 0x140000000..0x140100000 containing vtables 0x140010000 (APlayer) and 0x140020000 (AEnemy)
+    # - Objects at 0x20000000 + k * 0x100 with:
+    #   +0x00: qword vtable
+    #   +0x08: dword flags
+    #   +0x0C: float hp
+    #   +0x10: qword owner ptr
+    #   +0x20: ASCII name string
+    # - Strided pointer table at 0x30000000 (stride=24, 6 entries: obj0, nil, obj1, 0x123(bad), obj2, obj3)
+    # - Inline struct table at 0x31000000 (stride=16, 4 entries: dword id, float score, qword tag)
+    # - 2-level chunked_table (FUObjectArray) at 0x32000000 (chunk_elements=4, 3 chunks, chunk 1 = nil)
+    # - Multi-region heap for memory mode including an object at chunk boundary 0x4001FFFC (alignment=4)
+    rt.execute('''
+        local mem = {}
+        local function writeU32(addr, v)
+            if v < 0 then v = v + 0x100000000 end
+            mem[addr]     = v & 0xFF
+            mem[addr + 1] = (v >> 8) & 0xFF
+            mem[addr + 2] = (v >> 16) & 0xFF
+            mem[addr + 3] = (v >> 24) & 0xFF
+        end
+        local function writeU64(addr, v)
+            for i = 0, 7 do
+                mem[addr + i] = (v >> (i * 8)) & 0xFF
+            end
+        end
+        local function writeF32(addr, f)
+            local s = string.pack("<f", f)
+            for i = 1, 4 do mem[addr + i - 1] = s:byte(i) end
+        end
+        local function writeAscii(addr, s)
+            for i = 1, #s do mem[addr + i - 1] = s:byte(i) end
+            mem[addr + #s] = 0
+        end
+
+        local VT_PLAYER = 0x140010000
+        local VT_ENEMY  = 0x140020000
+        local VT_JUNK   = 0x555500000 -- outside any loaded module
+        local OWNER_PTR = 0x21000000
+
+        local objs = {
+            { addr = 0x20000100, vt = VT_PLAYER, flags = 0x05, hp = 100.0, owner = OWNER_PTR, name = "HeroOne" },
+            { addr = 0x20000200, vt = VT_PLAYER, flags = 0x05, hp = 0/0,   owner = OWNER_PTR, name = "NaNHero" },
+            { addr = 0x20000300, vt = VT_ENEMY,  flags = 0x01, hp = 50.0,  owner = OWNER_PTR, name = "Goblin" },
+            { addr = 0x20000400, vt = VT_PLAYER, flags = 0x07, hp = 85.5,  owner = OWNER_PTR, name = "HeroTwo" },
+            { addr = 0x20000500, vt = VT_PLAYER, flags = 0x05, hp = 120.0, owner = OWNER_PTR, name = "HeroThree" },
+        }
+        for _, o in ipairs(objs) do
+            writeU64(o.addr + 0x00, o.vt)
+            writeU32(o.addr + 0x08, o.flags)
+            writeF32(o.addr + 0x0C, o.hp)
+            writeU64(o.addr + 0x10, o.owner)
+            writeAscii(o.addr + 0x20, o.name)
+        end
+
+        -- Strided pointer table (stride=24, 6 slots)
+        local tbl = 0x30000000
+        writeU64(tbl + 0 * 24, 0x20000100)
+        writeU64(tbl + 1 * 24, 0)
+        writeU64(tbl + 2 * 24, 0x20000200) -- NaN hp
+        writeU64(tbl + 3 * 24, 0x123)      -- implausible pointer
+        writeU64(tbl + 4 * 24, 0x20000300) -- Enemy
+        writeU64(tbl + 5 * 24, 0x20000400) -- HeroTwo
+
+        -- Inline struct table (stride=16, 4 items, deref=false)
+        local inl = 0x31000000
+        for i = 0, 3 do
+            writeU32(inl + i * 16 + 0, 100 + i)
+            writeF32(inl + i * 16 + 4, 10.0 * (i + 1))
+            writeU64(inl + i * 16 + 8, OWNER_PTR + i * 0x10)
+        end
+
+        -- Chunked table (FUObjectArray): chunk_elements=4, stride=24, 3 chunks (total=12)
+        local chunks = 0x32000000
+        local c0 = 0x32010000
+        local c2 = 0x32030000
+        writeU64(chunks + 0 * 8, c0)
+        writeU64(chunks + 1 * 8, 0) -- NULL chunk 1
+        writeU64(chunks + 2 * 8, c2)
+        writeU64(c0 + 0 * 24, 0x20000100) -- idx 0
+        writeU64(c0 + 2 * 24, 0x20000400) -- idx 2
+        writeU64(c2 + 1 * 24, 0x20000500) -- idx 9
+
+        -- Memory-mode heap region: 0x40000000 (size 0x28000 > 128 KB chunkSize!)
+        -- Place a junk non-module vtable at 0x40000040, real player at 0x40000100,
+        -- another real player right at chunk boundary 0x4001FFFC (alignment=4!),
+        -- and a second region 0x41000000 with player at 0x41000080.
+        writeU64(0x40000040, VT_JUNK)
+        writeU32(0x40000048, 0x05)
+        writeF32(0x4000004C, 99.0)
+
+        writeU64(0x40000100, VT_PLAYER)
+        writeU32(0x40000108, 0x05)
+        writeF32(0x4000010C, 95.0)
+        writeU64(0x40000110, OWNER_PTR)
+
+        writeU64(0x4001FFFC, VT_PLAYER)
+        writeU32(0x4001FFFC + 8, 0x05)
+        writeF32(0x4001FFFC + 12, 88.0)
+        writeU64(0x4001FFFC + 16, OWNER_PTR)
+
+        writeU64(0x41000080, VT_PLAYER)
+        writeU32(0x41000088, 0x05)
+        writeF32(0x4100008C, 77.0)
+        writeU64(0x41000090, OWNER_PTR)
+
+        _G.__obj_read_calls = 0
+        _G.__obj_rtti_calls = 0
+        _G.targetIs64Bit = function() return true end
+        _G.getOpenedProcessID = function() return 4242 end
+        _G.enumModules = function()
+            return { { Name = "game.exe", Address = 0x140000000, Size = 0x100000 } }
+        end
+        _G.enumMemoryRegions = function()
+            return {
+                { BaseAddress = 0x40000000, RegionSize = 0x28000, State = 0x1000, Protect = 0x04 },
+                { BaseAddress = 0x41000000, RegionSize = 0x1000,  State = 0x1000, Protect = 0x04 },
+            }
+        end
+        _G.readBytes = function(addr, size, asTable)
+            _G.__obj_read_calls = _G.__obj_read_calls + 1
+            local out = {}
+            for i = 0, size - 1 do out[i + 1] = mem[addr + i] or 0 end
+            return out
+        end
+        _G.readPointer = function(addr)
+            local v = 0
+            for i = 0, 7 do v = v | ((mem[addr + i] or 0) << (i * 8)) end
+            return v
+        end
+        _G.readString = function(addr, maxLen, wide)
+            local bytes = {}
+            for i = 0, (maxLen or 64) - 1 do
+                local b = mem[addr + i] or 0
+                if b == 0 then break end
+                bytes[#bytes + 1] = string.char(b)
+            end
+            return table.concat(bytes)
+        end
+        _G.getRTTIClassName = function(addr)
+            _G.__obj_rtti_calls = _G.__obj_rtti_calls + 1
+            local vt = _G.readPointer(addr)
+            if vt == VT_PLAYER then return "APlayerCharacter" end
+            if vt == VT_ENEMY then return "AEnemyPawn" end
+            return nil
+        end
+    ''')
+
+    # 1. Table mode (deref=True): NaN rejected, mask_eq + float between + string contains + RTTI cache + pagination
+    r_t1 = call("scan_objects", {
+        "mode": "table",
+        "table_address": "0x30000000",
+        "count": 6,
+        "stride": 24,
+        "rtti_contains": "player",
+        "filters": [
+            {"offset": 0x08, "type": "dword", "op": "mask_eq", "mask": 0x05, "value": 0x05},
+            {"offset": 0x0C, "type": "float", "op": "between", "value": 50.0, "value2": 150.0},
+            {"offset": 0x10, "type": "pointer", "op": "valid_ptr"},
+            {"offset": 0x20, "type": "string", "op": "contains", "value": "hero"},
+        ],
+        "extract": [
+            {"name": "hp", "offset": 0x0C, "type": "float"},
+            {"name": "owner", "offset": 0x10, "type": "pointer"},
+            {"name": "name", "offset": 0x20, "type": "string"},
+        ],
+        "limit": 1,
+    })
+    r_t2 = call("scan_objects", {
+        "mode": "table",
+        "table_address": "0x30000000",
+        "count": 6,
+        "stride": 24,
+        "cursor": r_t1.get("next_cursor"),
+        "rtti_contains": "player",
+        "filters": [
+            {"offset": 0x08, "type": "dword", "op": "mask_eq", "mask": 0x05, "value": 0x05},
+            {"offset": 0x0C, "type": "float", "op": "between", "value": 50.0, "value2": 150.0},
+        ],
+        "extract": [{"name": "name", "offset": 0x20, "type": "string"}],
+        "limit": 5,
+    })
+    check("table mode finds index 0 with extracted fields and stops at limit=1",
+          r_t1.get("success") is True and r_t1.get("count") == 1 and
+          r_t1["matches"][0]["index"] == 0 and r_t1["matches"][0]["rtti"] == "APlayerCharacter" and
+          r_t1["matches"][0]["fields"]["name"] == "HeroOne" and
+          r_t1["matches"][0]["fields"]["hp"] == 100.0 and
+          r_t1.get("next_cursor") == 1 and r_t1.get("done") is False, r_t1)
+    check("table mode cursor resume rejects NaN/Enemy, caches RTTI, and finds index 5",
+          r_t2.get("success") is True and r_t2.get("count") == 1 and
+          r_t2["matches"][0]["index"] == 5 and r_t2["matches"][0]["fields"]["name"] == "HeroTwo" and
+          r_t2.get("rtti_cache_hits", 0) >= 1 and r_t2.get("done") is True, r_t2)
+
+    # 2. Table mode (deref=False) inline struct array uses single bulk readBytes!
+    rt.globals()["__obj_read_calls"] = 0
+    r_inl = call("scan_objects", {
+        "mode": "table",
+        "table_address": "0x31000000",
+        "count": 4,
+        "stride": 16,
+        "deref": False,
+        "filters": [
+            {"offset": 0, "type": "dword", "op": "ge", "value": 102},
+            {"offset": 4, "type": "float", "op": "gt", "value": 25.0},
+        ],
+        "extract": [
+            {"name": "id", "offset": 0, "type": "dword"},
+            {"name": "score", "offset": 4, "type": "float"},
+        ],
+    })
+    check("inline struct table (deref=False) matches items 2 and 3 in 1 bulk readBytes",
+          r_inl.get("success") is True and r_inl.get("count") == 2 and
+          [m["index"] for m in r_inl["matches"]] == [2, 3] and
+          rt.globals()["__obj_read_calls"] == 1,
+          (r_inl, rt.globals()["__obj_read_calls"]))
+
+    r_bad_mask = call("scan_objects", {
+        "mode": "table", "table_address": "0x31000000", "count": 1, "stride": 16, "deref": False,
+        "filters": [{"offset": 4, "type": "float", "op": "mask_eq", "mask": 1, "value": 1}],
+    })
+    check("scan_objects rejects mask_eq on float type", r_bad_mask.get("success") is False, r_bad_mask)
+
+    # 3. Chunked table mode (Unreal FUObjectArray / GObjects) with NULL chunk + cursor resume
+    r_ch1 = call("scan_objects", {
+        "mode": "chunked_table",
+        "chunks_address": "0x32000000",
+        "count": 12,
+        "chunk_elements": 4,
+        "stride": 24,
+        "rtti_exact": "APlayerCharacter",
+        "limit": 2,
+    })
+    r_ch2 = call("scan_objects", {
+        "mode": "chunked_table",
+        "chunks_address": "0x32000000",
+        "count": 12,
+        "chunk_elements": 4,
+        "stride": 24,
+        "cursor": r_ch1.get("next_cursor"),
+        "rtti_exact": "APlayerCharacter",
+        "limit": 10,
+    })
+    check("chunked_table returns indices [0, 2] then resumes across NULL chunk 1 to find [9]",
+          r_ch1.get("success") is True and [m["index"] for m in r_ch1["matches"]] == [0, 2] and
+          r_ch1.get("next_cursor") == 3 and r_ch1.get("done") is False and
+          r_ch2.get("success") is True and [m["index"] for m in r_ch2["matches"]] == [9] and
+          r_ch2.get("done") is True, (r_ch1, r_ch2))
+
+    # 4. Addresses mode
+    r_addr = call("scan_objects", {
+        "mode": "addresses",
+        "addresses": ["0x20000100", "0x20000300", "0x20000400"],
+        "vtable_values": ["0x140010000"],
+        "extract": [{"name": "name", "offset": 0x20, "type": "string"}],
+    })
+    check("addresses mode filters by vtable_values and extracts names",
+          r_addr.get("success") is True and r_addr.get("count") == 2 and
+          [m["fields"]["name"] for m in r_addr["matches"]] == ["HeroOne", "HeroTwo"], r_addr)
+
+    # 5. Memory mode: rejects empty constraint, scans across 128 KB chunk boundary (0x4001FFFC!),
+    #    skips non-module vtable via moduleRangesCache, and resumes via cursor across regions!
+    r_mem_empty = call("scan_objects", {"mode": "memory"})
+    check("memory mode rejects empty constraints", r_mem_empty.get("success") is False, r_mem_empty)
+
+    rt.execute('''
+        local st = _G.__CE_MCP_BRIDGE_STATE
+        st.rtti_cache.map = {}
+        st.rtti_cache.count = 0
+        _G.__obj_rtti_calls = 0
+    ''')
+    r_m1 = call("scan_objects", {
+        "mode": "memory",
+        "protection": "+W",
+        "alignment": 4,
+        "rtti_contains": "player",
+        "filters": [{"offset": 0x0C, "type": "float", "op": "between", "value": 70.0, "value2": 100.0}],
+        "limit": 2,
+    })
+    r_m2 = call("scan_objects", {
+        "mode": "memory",
+        "protection": "+W",
+        "alignment": 4,
+        "cursor": r_m1.get("next_cursor"),
+        "rtti_contains": "player",
+        "filters": [{"offset": 0x0C, "type": "float", "op": "between", "value": 70.0, "value2": 100.0}],
+        "limit": 10,
+    })
+    m1_addrs = [m["address"] for m in r_m1.get("matches", [])]
+    m2_addrs = [m["address"] for m in r_m2.get("matches", [])]
+    check("memory mode finds 0x40000100 and 128KB-boundary 0x4001FFFC, skips junk VT, resumes to 0x41000080",
+          r_m1.get("success") is True and m1_addrs == ["0x40000100", "0x4001FFFC"] and
+          r_m1.get("done") is False and r_m1.get("truncated") is True and
+          r_m2.get("success") is True and m2_addrs == ["0x41000080"] and
+          r_m2.get("done") is True and rt.globals()["__obj_rtti_calls"] == 1,
+          (r_m1, r_m2, rt.globals()["__obj_rtti_calls"]))
+
+    # Memory mode inline scalar fast-path (no vtable/RTTI)
+    r_m_scalar = call("scan_objects", {
+        "mode": "memory",
+        "start_address": "0x40000000",
+        "size": 0x200,
+        "alignment": 4,
+        "filters": [{"offset": 0x0C, "type": "float", "op": "eq", "value": 95.0}],
+    })
+    check("memory mode inline scalar fast-path finds exact float match",
+          r_m_scalar.get("success") is True and r_m_scalar.get("count") == 1 and
+          r_m_scalar["matches"][0]["address"] == "0x40000100" and r_m_scalar.get("done") is True, r_m_scalar)
+
+    section("[v11.7] native async MemScan, auto_init_limit, foundlist filter, offset pagination")
+    rt.execute('''
+        _G.soExactValue = 0; _G.soValueBetween = 1; _G.soBiggerThan = 2; _G.soSmallerThan = 3
+        _G.soIncreasedValue = 4; _G.soDecreasedValue = 5; _G.soChanged = 6; _G.soUnchanged = 7; _G.soUnknownValue = 8
+        _G.vtByte = 0; _G.vtWord = 1; _G.vtDword = 2; _G.vtQword = 3; _G.vtSingle = 4; _G.vtDouble = 5; _G.vtString = 6; _G.vtByteArray = 7
+        _G.rtRounded = 0; _G.fsmNotAligned = 0; _G.fsmAligned = 1
+        _G.__ms_instances = {}
+        _G.__fl_inits = 0
+        _G.__fl_destroys = 0
+        _G.__ms_destroys = 0
+        _G.__ms_terminates = 0
+        _G.__sim_results_found = 5000000
+        _G.__sim_fl_addrs = { "2000010C", "2000030C", "2000040C" }
+        _G.__sim_fl_vals  = { "100", "50", "85.5" }
+        _G.__sim_only_result = 0x20000100
+        _G.__last_next_args = nil
+
+        _G.createMemScan = function()
+            local obj = {
+                OnScanDone = nil,
+                _done = false,
+                _onlyOne = false,
+                setOnlyOneResult = function(s) end,
+                getOnlyResult = function() return _G.__sim_only_result end,
+                getProgress = function()
+                    return {
+                        TotalAddressesToScan = 1000000,
+                        CurrentlyScanned = _G.__ms_cur or 500000,
+                        ResultsFound = _G.__sim_results_found,
+                    }
+                end,
+                firstScan = function(...) end,
+                nextScan = function(...)
+                    _G.__last_next_args = { ... }
+                end,
+                waitTillDone = function() end,
+                terminateScan = function() _G.__ms_terminates = _G.__ms_terminates + 1 end,
+                destroy = function() _G.__ms_destroys = _G.__ms_destroys + 1 end,
+            }
+            _G.__ms_instances[#_G.__ms_instances + 1] = obj
+            return obj
+        end
+
+        _G.createFoundList = function(ms)
+            return {
+                initialize = function() _G.__fl_inits = _G.__fl_inits + 1 end,
+                getCount = function() return #_G.__sim_fl_addrs end,
+                getAddress = function(i) return _G.__sim_fl_addrs[i + 1] end,
+                getValue = function(i) return _G.__sim_fl_vals[i + 1] end,
+                destroy = function() _G.__fl_destroys = _G.__fl_destroys + 1 end,
+            }
+        end
+    ''')
+
+    # Async start -> returns running (wait_ms=0)
+    r_start = call("start_mem_scan", {
+        "value": "0x140010000", "type": "qword", "alignment": 8, "wait_ms": 0, "auto_init_limit": 500000
+    })
+    check("start_mem_scan returns running immediately when wait_ms=0",
+          r_start.get("success") is True and r_start.get("status") == "running" and
+          r_start["progress"]["percent"] == 50.0, r_start)
+
+    # Conflict guard when already running
+    r_conflict = call("start_mem_scan", {"value": "123", "type": "dword", "wait_ms": 0})
+    check("start_mem_scan refuses overlapping scan without replace=true",
+          r_conflict.get("success") is False and r_conflict.get("status") == "running", r_conflict)
+
+    # Cancel while running defers destroy until OnScanDone fires!
+    r_cancel = call("cancel_mem_scan")
+    check("cancel_mem_scan retires in-flight MemScan safely without synchronous destroy",
+          r_cancel.get("success") is True and r_cancel.get("was_running") is True and
+          r_cancel.get("pending_cancelled_scans") == 1 and
+          rt.globals()["__ms_terminates"] == 1 and rt.globals()["__ms_destroys"] == 0,
+          (r_cancel, rt.globals()["__ms_terminates"], rt.globals()["__ms_destroys"]))
+
+    rt.execute("_G.__ms_instances[1].OnScanDone()")
+    r_idle = call("poll_mem_scan")
+    check("cancelled MemScan self-destroys when OnScanDone fires",
+          r_idle.get("status") == "idle" and r_idle.get("pending_cancelled_scans") == 0 and
+          rt.globals()["__ms_destroys"] == 1, (r_idle, rt.globals()["__ms_destroys"]))
+
+    # Start scan that finishes with 5,000,000 results -> auto_init_limit prevents freeze!
+    r_big = call("start_mem_scan", {"value": "100", "type": "dword", "wait_ms": 0, "auto_init_limit": 500000})
+    rt.execute("_G.__ms_cur = 1000000; _G.__ms_instances[#_G.__ms_instances].OnScanDone()")
+    r_poll_skip = call("poll_mem_scan")
+    check("poll_mem_scan skips eager FoundList.initialize() when results_found > auto_init_limit",
+          r_poll_skip.get("success") is True and r_poll_skip.get("status") == "done" and
+          r_poll_skip.get("foundlist_initialized") is False and
+          r_poll_skip.get("results_found") == 5000000 and rt.globals()["__fl_inits"] == 0,
+          (r_poll_skip, rt.globals()["__fl_inits"]))
+
+    # Force initialize -> now FoundList exists!
+    r_poll_force = call("poll_mem_scan", {"force_initialize": True})
+    check("poll_mem_scan(force_initialize=True) materializes FoundList",
+          r_poll_force.get("success") is True and r_poll_force.get("foundlist_initialized") is True and
+          rt.globals()["__fl_inits"] == 1, r_poll_force)
+
+    # get_scan_results offset pagination
+    r_pg1 = call("get_scan_results", {"max": 2, "offset": 0})
+    r_pg2 = call("get_scan_results", {"max": 2, "offset": 2})
+    check("get_scan_results supports offset pagination with exact next_offset and truncated",
+          r_pg1.get("returned") == 2 and r_pg1.get("next_offset") == 2 and r_pg1.get("truncated") is True and
+          r_pg2.get("returned") == 1 and r_pg2.get("next_offset") == 3 and r_pg2.get("truncated") is False and
+          r_pg2["results"][0]["address"] == "0x2000040C", (r_pg1, r_pg2))
+
+    # scan_objects foundlist mode with negative base_offset=-0x0C (field hit -> object base!)
+    r_fl_obj = call("scan_objects", {
+        "mode": "foundlist",
+        "base_offset": -0x0C,
+        "vtable_values": ["0x140010000"],
+        "extract": [{"name": "name", "offset": 0x20, "type": "string"}],
+    })
+    check("scan_objects foundlist mode applies base_offset=-0x0C and filters objects",
+          r_fl_obj.get("success") is True and r_fl_obj.get("count") == 2 and
+          [m["address"] for m in r_fl_obj["matches"]] == ["0x20000100", "0x20000400"] and
+          [m["fields"]["name"] for m in r_fl_obj["matches"]] == ["HeroOne", "HeroTwo"], r_fl_obj)
+
+    # next_scan on async start_mem_scan runs asynchronously without blocking in waitTillDone()
+    r_nb_run = call("next_scan", {"scan_type": "between", "value": "0x10", "value2": 20, "wait_ms": 0, "auto_init_limit": 100})
+    check("next_scan on async scan returns running immediately and normalizes mixed radix (0x10..20 -> '10'..'14')",
+          r_nb_run.get("success") is True and r_nb_run.get("status") == "running" and
+          rt.globals()["__last_next_args"][3] == "10" and rt.globals()["__last_next_args"][4] == "14" and
+          rt.globals()["__last_next_args"][5] is True, (r_nb_run, dict(rt.globals()["__last_next_args"])))
+    rt.execute("_G.__ms_instances[#_G.__ms_instances].OnScanDone()")
+    r_nb = call("poll_mem_scan", {"auto_init_limit": 100})
+    check("next_scan async poll respects auto_init_limit when results_found is huge",
+          r_nb.get("success") is True and r_nb.get("status") == "done" and
+          r_nb.get("foundlist_initialized") is False, r_nb)
+
+    # only_one scan mode
+    r_one = call("start_mem_scan", {"value": "100", "type": "dword", "only_one": True, "replace": True, "wait_ms": 0})
+    rt.execute("_G.__ms_instances[#_G.__ms_instances].OnScanDone()")
+    r_one_done = call("poll_mem_scan")
+    check("only_one MemScan returns single address without FoundList",
+          r_one_done.get("success") is True and r_one_done.get("only_one") is True and
+          r_one_done.get("found") is True and r_one_done.get("address") == "0x20000100", r_one_done)
+
+    # PID change invalidates stale scan context
+    rt.execute("_G.getOpenedProcessID = function() return 9999 end")
+    r_pid = call("poll_mem_scan")
+    check("poll_mem_scan invalidates scan state when target PID changes",
+          r_pid.get("success") is False and "process changed" in r_pid.get("error", "").lower(), r_pid)
+    rt.execute("_G.getOpenedProcessID = function() return 4242 end")
+
+    section("[v11.7] Codex CE 7.5 parity & edge-case regressions (15 findings)")
+    # 1. CE 7.5 resets GetProgress().ResultsFound to 0 after OnScanDone -> must NOT eager-init huge scan
+    #    and when force_initialize=True runs, results_found must equal authoritative count (never 0)
+    rt.execute('''
+        _G.__ce75_ms = nil
+        _G.__ce75_fl_inits = 0
+        _G.__ce75_first_args = nil
+        _G.__ce75_next_args = nil
+        _G.__ce75_override_mode = "missing"
+        _G.__ce75_destroys = 0
+        _G.__ce75_progress_found = 0
+        _G.__ce75_has_terminate = false
+        _G.createMemScan = function()
+            local obj = {
+                OnScanDone = nil,
+                OnGuiUpdate = nil,
+                getProgress = function()
+                    return { TotalAddressesToScan = 1000, CurrentlyScanned = 1000, ResultsFound = _G.__ce75_progress_found }
+                end,
+                firstScan = function(...) _G.__ce75_first_args = { ... } end,
+                nextScan = function(...) _G.__ce75_next_args = { ... } end,
+                waitTillDone = function() end,
+                destroy = function() _G.__ce75_destroys = _G.__ce75_destroys + 1 end,
+            }
+            if _G.__ce75_has_terminate then
+                obj.terminateScan = function() end
+            end
+            if _G.__ce75_override_mode == "error" then
+                obj.setSpecialScanOptionsOverride = function() error("override unsupported") end
+            elseif _G.__ce75_override_mode == "ok" then
+                obj.setSpecialScanOptionsOverride = function(o) _G.__ce75_override_opts = o end
+            end
+            _G.__ce75_ms = obj
+            return obj
+        end
+        _G.createFoundList = function(ms)
+            return {
+                initialize = function() _G.__ce75_fl_inits = _G.__ce75_fl_inits + 1 end,
+                getCount = function() return 3 end,
+                getAddress = function(i) return string.format("%X", 0x20000100 + i * 0x10) end,
+                getValue = function(i) return "100" end,
+                destroy = function() end,
+            }
+        end
+    ''')
+
+    # CE 7.5 post-OnScanDone ResultsFound==0 on full-process range defers FoundList init
+    r_z0 = call("start_mem_scan", {"value": "100", "type": "dword", "alignment": 16, "wait_ms": 0})
+    rt.execute("_G.__ce75_ms.OnScanDone()")
+    r_z1 = call("poll_mem_scan")
+    check("CE 7.5 ResultsFound=0 after OnScanDone defers FoundList init on full-process scan",
+          r_z1.get("success") is True and r_z1.get("status") == "done" and
+          r_z1.get("foundlist_initialized") is False and r_z1.get("count_authoritative") is False and
+          rt.globals()["__ce75_fl_inits"] == 0, (r_z1, rt.globals()["__ce75_fl_inits"]))
+    check("FastScanParameter encodes alignment=16 as hex '10' (not decimal '16')",
+          rt.globals()["__ce75_first_args"][10] == "10" and r_z1.get("alignment") == 16,
+          (dict(rt.globals()["__ce75_first_args"]), r_z1))
+
+    # Force init returns authoritative count == results_found (never results_found=0 with count=3)
+    r_z2 = call("poll_mem_scan", {"force_initialize": True})
+    check("force_initialize returns authoritative count == results_found (3, not 0)",
+          r_z2.get("foundlist_initialized") is True and r_z2.get("count") == 3 and
+          r_z2.get("results_found") == 3 and r_z2.get("count_authoritative") is True, r_z2)
+
+    # OnGuiUpdate peak count > auto_init_limit preserved even after GetProgress resets to 0
+    call("cancel_mem_scan")
+    call("start_mem_scan", {"value": "100", "type": "dword", "wait_ms": 0, "auto_init_limit": 500000})
+    rt.execute("_G.__ce75_ms.OnGuiUpdate(_G.__ce75_ms, 1000, 500, 2500000); _G.__ce75_progress_found = 0; _G.__ce75_ms.OnScanDone()")
+    r_peak = call("poll_mem_scan")
+    check("OnGuiUpdate peak_results_found survives CE 7.5 post-scan reset to 0",
+          r_peak.get("foundlist_initialized") is False and r_peak.get("results_found") == 2500000, r_peak)
+
+    # Reject mem_private/mem_image/mem_mapped when setSpecialScanOptionsOverride is absent or errors
+    call("cancel_mem_scan")
+    rt.globals()["__ce75_destroys"] = 0
+    r_ov_miss = call("start_mem_scan", {"value": "100", "mem_private": True, "wait_ms": 0})
+    rt.globals()["__ce75_override_mode"] = "error"
+    r_ov_err = call("start_mem_scan", {"value": "100", "mem_mapped": False, "wait_ms": 0})
+    rt.globals()["__ce75_override_mode"] = "missing"
+    check("start_mem_scan rejects mem_private/mem_mapped when override API missing or errors",
+          r_ov_miss.get("success") is False and r_ov_err.get("success") is False and
+          rt.globals()["__ce75_destroys"] == 2, (r_ov_miss, r_ov_err, rt.globals()["__ce75_destroys"]))
+
+    # Deferred scan release without terminateScan reports draining=True and blocks overlapping scan
+    call("start_mem_scan", {"value": "100", "type": "dword", "wait_ms": 0})
+    r_rep_block = call("start_mem_scan", {"value": "200", "type": "dword", "replace": True, "wait_ms": 0})
+    r_c_drain = call("cancel_mem_scan")
+    r_block_drain = call("start_mem_scan", {"value": "200", "type": "dword", "wait_ms": 0})
+    check("CE 7.5 without terminateScan reports draining=True and prevents overlapping full scans",
+          r_rep_block.get("success") is False and
+          r_c_drain.get("released") is True and r_c_drain.get("cancelled") is False and
+          r_c_drain.get("draining") is True and r_c_drain.get("native_terminated") is False and
+          r_block_drain.get("success") is False and r_block_drain.get("draining") is True,
+          (r_rep_block, r_c_drain, r_block_drain))
+    rt.execute("_G.__ce75_ms.OnScanDone()")
+
+    # 32-bit pointer alias resolves to vtDword + alignment=4 (explicit qword stays vtQword + 8)
+    rt.execute("_G.targetIs64Bit = function() return false end")
+    call("start_mem_scan", {"value": "0x1000", "type": "pointer", "wait_ms": 0})
+    ptr32_args = dict(rt.globals()["__ce75_first_args"])
+    rt.execute("_G.__ce75_ms.OnScanDone()")
+    call("start_mem_scan", {"value": "0x1000", "type": "qword", "wait_ms": 0})
+    qword32_args = dict(rt.globals()["__ce75_first_args"])
+    rt.execute("_G.__ce75_ms.OnScanDone(); _G.targetIs64Bit = function() return true end")
+    check("type='pointer' uses vtDword+align 4 on x86 while explicit qword stays vtQword+align 8",
+          ptr32_args[2] == rt.globals()["vtDword"] and ptr32_args[10] == "4" and
+          qword32_args[2] == rt.globals()["vtQword"] and qword32_args[10] == "8",
+          (ptr32_args, qword32_args))
+
+    # Between mixed radix normalization in start_mem_scan (0x10..20 -> '10'..'14', isHex=True)
+    call("start_mem_scan", {"scan_option": "between", "value": "0x10", "value2": 20, "type": "dword", "wait_ms": 0})
+    btw_args = dict(rt.globals()["__ce75_first_args"])
+    rt.execute("_G.__ce75_ms.OnScanDone()")
+    check("start_mem_scan between normalizes mixed-radix bounds 0x10..20 to '10'..'14' with isHex=true",
+          btw_args[4] == "10" and btw_args[5] == "14" and btw_args[11] is True, btw_args)
+
+    # Preserve isUnicode and caseSensitive during next_scan refinement
+    call("start_mem_scan", {"value": "Hero", "type": "wstring", "case_sensitive": True, "wait_ms": 0})
+    rt.execute("_G.__ce75_ms.OnScanDone()")
+    call("next_scan", {"value": "Hero2", "scan_type": "exact", "wait_ms": 0})
+    next_str_args = dict(rt.globals()["__ce75_next_args"])
+    rt.execute("_G.__ce75_ms.OnScanDone()")
+    check("next_scan preserves isUnicode=true and caseSensitive=true from start_mem_scan",
+          next_str_args[7] is True and next_str_args[8] is True, next_str_args)
+    call("cancel_mem_scan")
+
+    # RTTI at non-zero vtable_offset + CE 7.5 enumModules without Size (uses getModuleSize)
+    rt.execute('''
+        local vt2 = 0x140030000
+        local secObj = 0x22000100
+        local rmem = {}
+        local function w64(a, v) for i=0,7 do rmem[a+i] = (v >> (i*8)) & 0xFF end end
+        w64(secObj + 0x00, 0x140010000) -- primary vtable at +0x00
+        w64(secObj + 0x10, vt2)         -- secondary vtable at +0x10
+        w64(0x22000200 + 0x10, 0x555500000) -- non-module junk vtable at +0x10
+        _G.__rtti_seen_addrs = {}
+        _G.enumModules = function()
+            -- CE 7.5 omits Size from enumModules entries!
+            return { { Name = "game.exe", Address = 0x140000000 } }
+        end
+        _G.getModuleSize = function(name)
+            if name == "game.exe" then return 0x100000 end
+            return 0
+        end
+        _G.readBytes = function(addr, size, asTable)
+            local out = {}
+            for i = 0, size - 1 do out[i + 1] = rmem[addr + i] or 0 end
+            return out
+        end
+        _G.getRTTIClassName = function(addr)
+            _G.__rtti_seen_addrs[#_G.__rtti_seen_addrs + 1] = addr
+            if addr == secObj + 0x10 then return "ISecondaryInterface" end
+            return "PrimaryWrong"
+        end
+    ''')
+    call("cleanup")
+    r_voff = call("scan_objects", {
+        "mode": "addresses",
+        "addresses": ["0x22000100", "0x22000200"],
+        "vtable_offset": 0x10,
+        "include_rtti": True,
+        "refresh_modules": True,
+    })
+    seen_rtti = list(rt.globals()["__rtti_seen_addrs"].values())
+    check("scan_objects resolves RTTI at objAddr+vtable_offset and uses getModuleSize when enumModules omits Size",
+          r_voff.get("success") is True and r_voff["matches"][0]["rtti"] == "ISecondaryInterface" and
+          seen_rtti == [0x22000110], (r_voff, seen_rtti))
+
+    # Bounded memory scan: start_address+size+cursor stays inside bounds, max_entries enforced,
+    # AND 4 KB page-gap fallback recovers readable objects after an unreadable page!
+    rt.execute('''
+        local pmem = {}
+        local function w64(a, v) for i=0,7 do pmem[a+i] = (v >> (i*8)) & 0xFF end end
+        local function w32(a, v) for i=0,3 do pmem[a+i] = (v >> (i*8)) & 0xFF end end
+        -- Bounded scan test: two objects inside [0x60000000, 0x60000200) and one OUTSIDE at 0x60000240
+        w64(0x60000040, 0x140010000); w32(0x60000048, 777)
+        w64(0x60000100, 0x140010000); w32(0x60000108, 777)
+        w64(0x60000240, 0x140010000); w32(0x60000248, 777)
+
+        -- Page-gap test across 3 pages [0x61000000..0x61003000): page 1 (0x61001000..0x61001FFF) is UNREADABLE!
+        -- Put valid entries on page 0 and page 2 (for both table mode and memory mode)
+        w64(0x61000000, 0x140010000); w32(0x61000008, 888)
+        w64(0x61002000, 0x140010000); w32(0x61002008, 888)
+
+        _G.readBytes = function(addr, size, asTable)
+            local badStart, badEnd = 0x61001000, 0x61002000
+            if addr >= badStart and addr < badEnd then return nil end
+            local reqEnd = addr + size
+            if addr < badStart and reqEnd > badStart then
+                -- Simulate partial read stopping at unreadable page boundary
+                size = badStart - addr
+            end
+            local out = {}
+            for i = 0, size - 1 do out[i + 1] = pmem[addr + i] or 0 end
+            return out
+        end
+    ''')
+    r_b1 = call("scan_objects", {
+        "mode": "memory", "start_address": "0x60000000", "size": 0x200, "alignment": 8,
+        "vtable_values": ["0x140010000"], "limit": 1,
+    })
+    r_b2 = call("scan_objects", {
+        "mode": "memory", "start_address": "0x60000000", "size": 0x200, "alignment": 8,
+        "cursor": r_b1.get("next_cursor"), "vtable_values": ["0x140010000"], "limit": 5,
+    })
+    check("bounded memory scan with start_address+size+cursor resumes cleanly without repeating or escaping bounds",
+          [m["address"] for m in r_b1["matches"]] == ["0x60000040"] and
+          [m["address"] for m in r_b2["matches"]] == ["0x60000100"] and r_b2.get("done") is True,
+          (r_b1, r_b2))
+
+    r_me = call("scan_objects", {
+        "mode": "memory", "start_address": "0x60000000", "size": 0x200, "alignment": 8,
+        "filters": [{"offset": 8, "type": "dword", "op": "eq", "value": 999999}],
+        "max_entries": 1,
+    })
+    check("memory mode enforces max_entries=1 and returns next aligned cursor",
+          r_me.get("scanned_entries") == 1 and r_me.get("next_cursor") == "0x60000008" and
+          r_me.get("done") is False and r_me.get("truncated") is True, r_me)
+
+    r_gap_tbl = call("scan_objects", {
+        "mode": "table", "table_address": "0x61000000", "count": 768, "stride": 16, "deref": False,
+        "filters": [{"offset": 8, "type": "dword", "op": "eq", "value": 888}],
+    })
+    r_gap_mem = call("scan_objects", {
+        "mode": "memory", "start_address": "0x61000000", "size": 0x3000, "alignment": 8,
+        "vtable_values": ["0x140010000"],
+        "filters": [{"offset": 8, "type": "dword", "op": "eq", "value": 888}],
+    })
+    check("table and memory modes recover readable entries after an unreadable 4 KB page gap",
+          [m["address"] for m in r_gap_tbl["matches"]] == ["0x61000000", "0x61002000"] and
+          r_gap_tbl.get("unreadable_entries") == 256 and
+          [m["address"] for m in r_gap_mem["matches"]] == ["0x61000000", "0x61002000"] and
+          r_gap_mem.get("unreadable_bytes") == 4096,
+          (r_gap_tbl, r_gap_mem))
+
+    section("[v11.7] evaluate_lua watchdog, yield guard, aob_scan alignment, cleanup & status")
+    # Real wall-clock tick counter for watchdog test
+    rt.execute("_G.getTickCount = function() return math.floor(os.clock() * 1000) end")
+    r_loop = call("evaluate_lua", {"code": "while true do end", "time_budget_ms": 40})
+    check("evaluate_lua aborts infinite loop cleanly under time_budget_ms",
+          r_loop.get("success") is False and r_loop.get("timed_out") is True, r_loop)
+
+    r_pcall_loop = call("evaluate_lua", {"code": "while true do pcall(function() local x = 1 + 1 end) end", "time_budget_ms": 40})
+    check("evaluate_lua aborts infinite pcall loop cleanly via count-1 re-arm",
+          r_pcall_loop.get("success") is False and r_pcall_loop.get("timed_out") is True, r_pcall_loop)
+
+    r_yield = call("evaluate_lua", {"code": "coroutine.yield(123); return 456", "time_budget_ms": 1000})
+    check("evaluate_lua rejects coroutine.yield() instead of reporting partial completion",
+          r_yield.get("success") is False and r_yield.get("yielded") is True, r_yield)
+
+    r_ok_lua = call("evaluate_lua", {"code": "return 6 * 7", "serialize_result": True, "time_budget_ms": 1000})
+    check("evaluate_lua restores hook and runs normally after timeout",
+          r_ok_lua.get("success") is True and r_ok_lua.get("result") == 42 and
+          r_ok_lua.get("elapsed_ms") is not None, r_ok_lua)
+
+    r_no_hook = call("evaluate_lua", {"code": "return 'ok'", "time_budget_ms": 0})
+    check("evaluate_lua time_budget_ms=0 disables watchdog cleanly",
+          r_no_hook.get("success") is True and r_no_hook.get("result") == "ok", r_no_hook)
+
+    # aob_scan alignment + exact limit=1 resume
+    rt.execute('''
+        local amem = {}
+        local pat = { 0xDE, 0xAD, 0xBE, 0xEF }
+        for i = 1, 4 do
+            amem[0x500004 + i - 1] = pat[i] -- unaligned for 8
+            amem[0x500010 + i - 1] = pat[i] -- aligned to 8 (#1)
+            amem[0x500020 + i - 1] = pat[i] -- aligned to 8 (#2)
+        end
+        _G.readBytes = function(addr, size, asTable)
+            local out = {}
+            for i = 0, size - 1 do out[i + 1] = amem[addr + i] or 0 end
+            return out
+        end
+    ''')
+    r_a1 = call("aob_scan", {
+        "pattern": "DE AD BE EF", "start_address": "0x500000", "size": 0x100, "alignment": 8, "limit": 1
+    })
+    r_a2 = call("aob_scan", {
+        "pattern": "DE AD BE EF", "start_address": r_a1.get("next_start_address"), "size": 0x100, "alignment": 8, "limit": 5
+    })
+    check("aob_scan alignment=8 skips 0x500004 and limit=1 resumes to find 0x500020",
+          r_a1.get("count") == 1 and r_a1["addresses"][0]["address"] == "0x00500010" and
+          r_a2.get("count") == 1 and r_a2["addresses"][0]["address"] == "0x00500020", (r_a1, r_a2))
+
+    # cleanup invalidates scan caches cleanly (scope check!) and status reports rtti_cache_entries
+    rt.execute('''
+        local st = _G.__CE_MCP_BRIDGE_STATE
+        st.rtti_cache.pid = 4242
+        st.rtti_cache.map[0x140010000] = "APlayerCharacter"
+        st.rtti_cache.count = 1
+    ''')
+    r_st1 = call("status")
+    r_cln = call("cleanup")
+    r_st2 = call("status")
+    check("cleanup clears rtti_cache and runs without scope error",
+          r_cln.get("success") is True and
+          r_st1.get("rtti_cache_entries", 0) == 1 and
+          r_st2.get("rtti_cache_entries") == 0, (r_st1, r_cln, r_st2))
+
+
 def main():
     print("=" * 70)
     print("CE MCP Bridge - offline regression tests (no Cheat Engine required)")
@@ -1705,6 +2467,7 @@ def main():
     test_idle_watchdog()
     test_optimizations_and_edge_fixes()
     test_bridge_hardening_regressions()
+    test_large_object_scan_and_async_memscan()
 
     print("\n" + "=" * 70)
     print("%d checks, %d failed" % (CHECKS, len(FAILURES)))

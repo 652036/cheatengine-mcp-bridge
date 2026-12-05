@@ -728,6 +728,103 @@ class HardeningAndValidationTests(unittest.TestCase):
             self.assertTrue(json.loads(ok)["success"])
             send.assert_called_once()
 
+    def test_v11_7_tools_registered_and_retry_safe_classification(self):
+        tools = asyncio.run(server.mcp.list_tools())
+        names = {t.name for t in tools}
+        for required in ("start_mem_scan", "poll_mem_scan", "cancel_mem_scan", "scan_objects"):
+            self.assertIn(required, names)
+        self.assertEqual(len(names), 52)
+        self.assertIn("poll_mem_scan", server.RETRY_SAFE_METHODS)
+        self.assertIn("scan_objects", server.RETRY_SAFE_METHODS)
+        self.assertNotIn("start_mem_scan", server.RETRY_SAFE_METHODS)
+        self.assertNotIn("cancel_mem_scan", server.RETRY_SAFE_METHODS)
+
+    def test_v11_7_parameter_clamping_and_validation(self):
+        with patch.object(server.ce_client, "send_command", return_value={"success": True}) as send:
+            server.start_mem_scan(
+                value="0x140010000", type="qword", alignment=8,
+                only_one=True, mem_private=True, wait_ms=999999,
+                auto_init_limit=-5, timeout_ms=999999,
+            )
+            self.assertEqual(send.call_args.args[0], "start_mem_scan")
+            p = send.call_args.args[1]
+            self.assertEqual(p["alignment"], 8)
+            self.assertEqual(p["wait_ms"], 10000)
+            self.assertEqual(p["auto_init_limit"], 0)
+            self.assertTrue(p["only_one"])
+            self.assertTrue(p["mem_private"])
+            self.assertEqual(send.call_args.kwargs["timeout_ms"], 60000)
+            self.assertEqual(send.call_args.kwargs["max_retries"], 1)
+
+            for bad_align in (0, 3, 5, 32, True, False):
+                with self.subTest(bad_align=bad_align):
+                    with self.assertRaises(ValueError):
+                        server.start_mem_scan(value="1", alignment=bad_align)
+                    with self.assertRaises(ValueError):
+                        server.aob_scan("48 8B 05", alignment=bad_align)
+                    with self.assertRaises(ValueError):
+                        server.scan_objects(mode="memory", alignment=bad_align)
+
+            server.poll_mem_scan(wait_ms=-10, force_initialize=True, auto_init_limit=99_999_999)
+            self.assertEqual(send.call_args.args[0], "poll_mem_scan")
+            self.assertEqual(send.call_args.args[1], {
+                "wait_ms": 0, "force_initialize": True, "auto_init_limit": 5000000,
+            })
+
+            server.cancel_mem_scan()
+            self.assertEqual(send.call_args.args[0], "cancel_mem_scan")
+            self.assertEqual(send.call_args.kwargs["max_retries"], 1)
+
+            server.scan_objects(
+                mode="chunked_table", chunks_address="0x32000000", count=20_000_000,
+                limit=99999, max_entries=99_999_999, time_budget_ms=50,
+                max_windows=999, window_size=100,
+            )
+            self.assertEqual(send.call_args.args[0], "scan_objects")
+            sp = send.call_args.args[1]
+            self.assertEqual(sp["count"], 10000000)
+            self.assertEqual(sp["limit"], 2000)
+            self.assertEqual(sp["max_entries"], 5000000)
+            self.assertEqual(sp["time_budget_ms"], 100)
+            self.assertEqual(sp["max_windows"], 256)
+            self.assertEqual(sp["window_size"], 4096)
+            self.assertNotIn("deref", sp)
+            self.assertNotIn("stride", sp)
+
+            with self.assertRaises(ValueError):
+                server.scan_objects(mode="table", pointer_offset=True)
+
+            server.get_scan_results(max=50, offset=-5, force_initialize=True, auto_init_limit=100, time_budget_ms=50)
+            gp = send.call_args.args[1]
+            self.assertEqual(gp["offset"], 0)
+            self.assertTrue(gp["force_initialize"])
+            self.assertEqual(gp["auto_init_limit"], 100)
+            self.assertEqual(gp["time_budget_ms"], 100)
+
+            server.get_scan_results(max=50, offset=250_000_000)
+            self.assertEqual(send.call_args.args[1]["offset"], 250_000_000)
+            with self.assertRaises(ValueError):
+                server.get_scan_results(offset=True)
+
+            server.next_scan(scan_type="changed")
+            self.assertNotIn("value", send.call_args.args[1])
+            server.next_scan(value=10, value2=20, scan_type="between", hex=True, wait_ms=99999, timeout_ms=99999)
+            np = send.call_args.args[1]
+            self.assertEqual((np["value"], np["value2"], np["hex"], np["wait_ms"]), (10, 20, True, 10000))
+            self.assertEqual(send.call_args.kwargs["timeout_ms"], 60000)
+            self.assertEqual(send.call_args.kwargs["max_retries"], 1)
+
+            server.aob_scan("DE AD BE EF", alignment=8)
+            self.assertEqual(send.call_args.args[1]["alignment"], 8)
+
+            server.evaluate_lua("return 1", time_budget_ms=250000)
+            self.assertEqual(send.call_args.args[1]["time_budget_ms"], 250000)
+            self.assertGreaterEqual(send.call_args.kwargs["timeout_ms"], 260000)
+
+            server.evaluate_lua("return 1", time_budget_ms=0)
+            self.assertEqual(send.call_args.args[1]["time_budget_ms"], 0)
+            self.assertIsNone(send.call_args.kwargs["timeout_ms"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,4 +1,4 @@
-# MCP Bridge Command Reference (v11.6.2)
+# MCP Bridge Command Reference (v11.7.0)
 
 > **For AI Agents**: This document describes all available commands in the Cheat Engine MCP Bridge. Use these commands to perform memory analysis, reverse engineering, and dynamic tracing on target processes.
 >
@@ -355,13 +355,20 @@ without reloading the Lua script in Cheat Engine.
 ## 5. Pattern Scanning
 
 ### `aob_scan` / `pattern_scan`
-**Purpose**: Scan memory for a byte pattern (Array of Bytes).
+**Purpose**: Scan memory for a byte pattern (Array of Bytes) across one or more bounded windows.
 
 **Parameters**:
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
 | `pattern` | string | Yes | - | AOB pattern with wildcards (e.g., "4D 5A ?? 00") |
-| `limit` | int | No | 100 | Maximum results to return |
+| `protection` | string | No | "+X" | Protection filter (`+X`, `+W`, `+W-C`, etc.) |
+| `limit` | int | No | 100 | Maximum results to return (1..1000) |
+| `start_address` | string | No | auto | Explicit scan start or cursor (`next_start_address`) |
+| `size` | int | No | auto | Explicit bounded window size (max 200,000) |
+| `time_budget_ms` | int | No | 1500 | Wall-clock time budget (100..10000 ms) |
+| `max_windows` | int | No | 1 | Consecutive windows to walk in one call (1..64) |
+| `alignment` | int | No | 1 | Match address alignment (`1`, `2`, `4`, `8`, or `16`) |
+| `allow_unsafe_global` | bool | No | false | Allow low-entropy patterns on unbounded scans |
 
 **Returns**:
 ```json
@@ -369,11 +376,88 @@ without reloading the Lua script in Cheat Engine.
   "success": true,
   "pattern": "4D 5A ?? 00",
   "count": 3,
-  "addresses": ["0x00400000", "0x10000000", "0x20000000"]
+  "addresses": [{"address": "0x00400000", "value": 4194304}],
+  "next_start_address": "0x00430D40",
+  "truncated": true
 }
 ```
 
-**Tip**: Use `??` as wildcard for unknown bytes.
+**Tip**: Use `??` as wildcard for unknown bytes. When hitting `limit`, `next_start_address` points to the exact next candidate address so continuation never skips matches in the same window.
+
+---
+
+### `start_mem_scan`
+**Purpose**: Start a full-process native multi-threaded Cheat Engine `MemScan` asynchronously without freezing CE's UI thread. Ideal for scanning gigabytes of memory or finding all instances of a known vtable pointer (`type="qword"`, `alignment=8`).
+
+**Parameters**:
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `value` | string/int/float | Conditional | - | Target value (hex `0x...` auto-detected for integer types); optional for `scan_option="unknown"` |
+| `type` | string | No | "dword" | `byte`, `word`, `dword`, `qword`/`pointer`, `float`, `double`, `string`, `wstring`, `bytearray`/`aob` |
+| `scan_option` | string | No | "exact" | `exact`, `unknown`, `bigger`, `smaller`, `between` |
+| `value2` | string/int/float | Conditional | - | Upper bound for `scan_option="between"` |
+| `protection` | string | No | "+W-C" | CE protection filter |
+| `start_address` | string | No | `0x0` | Scan range start |
+| `end_address` | string | No | full user space | Scan range end (`0x7FFFFFFFFFFF` on x64, `0xFFFFFFFF` on x86) |
+| `size` | int | No | 0 | Alternative to `end_address` (`start_address + size - 1`) |
+| `alignment` | int | No | natural | Alignment (`1`, `2`, `4`, `8`, or `16`) |
+| `hex` | bool | No | false | Interpret value(s) as hexadecimal |
+| `case_sensitive` | bool | No | false | Case-sensitive string scan |
+| `only_one` | bool | No | false | Stop on first match (`getOnlyResult()`) without allocating FoundList |
+| `mem_private` / `mem_image` / `mem_mapped` | bool | No | CE default | Override CE memory type filters |
+| `wait_ms` | int | No | 2000 | Non-blocking UI-pumped wait (0..10000 ms) before returning `status="running"` |
+| `auto_init_limit` | int | No | 500000 | Skip eager `FoundList.initialize()` when `results_found` exceeds this cap |
+| `force_initialize` | bool | No | false | Force `FoundList.initialize()` even above `auto_init_limit` |
+| `replace` | bool | No | false | Safely retire an in-flight background scan before starting a new one |
+
+---
+
+### `poll_mem_scan`
+**Purpose**: Check progress or finalize the background scan started by `start_mem_scan`.
+
+**Parameters**:
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `wait_ms` | int | No | 0 | Optional non-blocking UI-pumped wait (0..10000 ms) |
+| `force_initialize` | bool | No | false | Explicitly initialize FoundList even above `auto_init_limit` |
+| `auto_init_limit` | int | No | 500000 | FoundList auto-initialization threshold |
+
+**Returns**: `status` (`"running"`, `"done"`, or `"idle"`), `progress` (`total_addresses`, `currently_scanned`, `results_found`, `percent`), `foundlist_initialized`, `count`, and optional `hint`.
+
+---
+
+### `cancel_mem_scan`
+**Purpose**: Safely cancel and release any active or retained `MemScan` / `FoundList` without blocking CE's main thread. If the CE version does not expose `MemScan.terminateScan`, reports `draining=true` / `native_terminated=false` while the detached scanner finishes and self-destroys on `OnScanDone`, and prevents overlapping full-process scans until `pending_cancelled_scans == 0`.
+
+**Parameters**: None
+
+---
+
+### `scan_objects`
+**Purpose**: High-throughput anti-freeze object scanner designed to traverse and filter millions of objects inside Cheat Engine using 128–256 KB bulk reads, cached `vtable -> RTTI` lookups, module-range vtable pre-filtering, throttled UI pumping, and strict `time_budget_ms` + `next_cursor` pagination.
+
+**Modes**:
+- `table`: Flat or strided pointer array (`deref=true`, default) or inline struct array (`deref=false`) at `table_address` (`count`, `stride`, `pointer_offset`).
+- `chunked_table`: 2-level chunked pointer table such as Unreal `FUObjectArray` / `GObjects` (`chunks_address`, `count`, `chunk_elements=65536`, `stride=24`, `pointer_offset=0`).
+- `foundlist`: Filter native `MemScan` / `FoundList` results with optional `base_offset` (e.g. `-0x10` to step from field hit to object base) and `deref=false|true`.
+- `memory`: Full-heap aligned scan across readable/writable regions (`protection="+W"`, `alignment`, `max_windows`, `window_size`, `start_address`/`size`, `refresh`). Requires at least one constraint (`vtable_values`, `rtti_contains`, `rtti_exact`, or `filters`).
+- `addresses`: Batch filter and field extraction over up to 10,000 explicit addresses.
+
+**Key Parameters**:
+| Name | Type | Default | Description |
+|------|------|---------|-------------|
+| `mode` | string | `"table"` | `table`, `chunked_table`, `foundlist`, `memory`, or `addresses` |
+| `cursor` | int/string | `0` | Resume cursor returned as `next_cursor` by the previous call |
+| `vtable_offset` | int | `0` | Offset of the vtable pointer inside each object |
+| `vtable_values` | string[] | - | Whitelist of acceptable vtable addresses |
+| `rtti_contains` / `rtti_exact` / `include_rtti` | string/bool | - | Cached RTTI class name matching/output (module-range pre-filtered) |
+| `filters` | object[] | - | Up to 32 ANDed predicates: `{"offset": 16, "type": "dword|int32|float|double|qword|pointer|string|wstring|byte|word", "op": "eq|ne|lt|le|gt|ge|between|in|mask_eq|contains|prefix|valid_ptr", "value": ...}` |
+| `extract` | object[] | - | Up to 32 fields to read from matched objects: `{"name": "hp", "offset": 12, "type": "float"}` |
+| `limit` | int | `100` | Max matches per call (1..2000) |
+| `max_entries` | int | `500000` | Max entries scanned per call (1..5000000) |
+| `time_budget_ms` | int | `1500` | Wall-clock time budget per call (100..10000 ms) |
+
+**Returns**: `matches`, `count`, `scanned_entries`, `valid_pointers`, `next_cursor`, `done`, `truncated`, `rtti_cache_hits`, `rtti_cache_misses`, `elapsed_ms` (plus `unreadable_entries` in `table`/`chunked_table`, and `scanned_bytes` / `unreadable_bytes` / `windows_scanned` in `memory` mode).
 
 ---
 
@@ -411,19 +495,26 @@ one scan window per call.
 ---
 
 ### `get_scan_results`
-**Purpose**: Retrieve results from the last `scan_all` / `next_scan` operation.
+**Purpose**: Retrieve paginated results from the last `scan_all`, `start_mem_scan`, or `next_scan` operation.
 
 **Parameters**:
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
-| `max` | int | No | 100 | Maximum results to return |
+| `max` | int | No | 100 | Maximum results to return (1..10000) |
+| `offset` | int | No | 0 | Zero-based starting index for pagination |
+| `force_initialize` | bool | No | false | Explicitly initialize FoundList if deferred by `auto_init_limit` |
+| `auto_init_limit` | int | No | 500000 | Auto-initialization threshold for huge result sets |
+| `time_budget_ms` | int | No | 3000 | Wall-clock budget for reading results (100..10000 ms) |
 
 **Returns**:
 ```json
 {
   "success": true,
   "total": 47,
+  "offset": 0,
   "returned": 2,
+  "next_offset": 2,
+  "truncated": true,
   "results": [
     {"address": "0x12345678", "value": "100"},
     {"address": "0x23456789", "value": "100"}
@@ -434,13 +525,18 @@ one scan window per call.
 ---
 
 ### `next_scan`
-**Purpose**: Filter results from a previous scan (narrowing down addresses).
+**Purpose**: Filter results from a previous `scan_all` or `start_mem_scan` (narrowing down addresses).
 
 **Parameters**:
 | Name | Type | Required | Default | Description |
 |------|------|----------|---------|-------------|
-| `value` | string | Yes | - | New value to scan for (used with "exact", "bigger", "smaller") |
-| `scan_type` | string | No | "exact" | "exact", "increased", "decreased", "changed", "unchanged", "bigger", "smaller" |
+| `value` | string/int/float | Conditional | - | Value for `exact`, `bigger`, `smaller`, `between` (optional for `changed`/`unchanged`/`increased`/`decreased`) |
+| `scan_type` | string | No | "exact" | `exact`, `increased`, `decreased`, `changed`, `unchanged`, `bigger`, `smaller`, `between` |
+| `value2` | string/int/float | Conditional | - | Upper bound for `scan_type="between"` |
+| `hex` | bool | No | false | Interpret value(s) as hexadecimal (mixed-radix `between` bounds are automatically normalized) |
+| `wait_ms` | int | No | 2000 | Non-blocking UI-pumped wait (0..10000 ms) when refining a full-process `start_mem_scan` asynchronously |
+| `auto_init_limit` | int | No | 500000 | Skip eager FoundList initialization above this result count |
+| `force_initialize` | bool | No | false | Force FoundList initialization even above `auto_init_limit` |
 
 **Returns**:
 ```json
@@ -904,28 +1000,33 @@ Completed one-shot/capped state is retained after the hardware slot is released.
 ## 9. Lua Evaluation
 
 ### `evaluate_lua`
-**Purpose**: Execute arbitrary Lua code in Cheat Engine's context.
+**Purpose**: Execute arbitrary Lua code in Cheat Engine's context with a coroutine-isolated anti-freeze watchdog.
 
 **Parameters**:
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `code` | string | Yes | Lua code to execute |
+| Name | Type | Required | Default | Description |
+|------|------|----------|---------|-------------|
+| `code` | string | Yes | - | Lua code to execute |
+| `serialize_result` / `structured` | bool | No | false | Preserve structured table return values as JSON |
+| `time_budget_ms` | int | No | 30000 | Anti-freeze watchdog budget (0 disables, max 300000 ms). Pumps CE UI messages every 50 ms and aborts runaway/infinite loops cleanly. |
 
 **Returns**:
 ```json
 {
   "success": true,
-  "result": "return value as string"
+  "result": "2",
+  "result_type": "number",
+  "serialized": false,
+  "elapsed_ms": 1
 }
 ```
 
 **Example**:
 ```json
-{"code": "return 1 + 1"}
-→ {"success": true, "result": "2"}
+{"code": "return 1 + 1", "time_budget_ms": 5000}
+→ {"success": true, "result": "2", "result_type": "number", "serialized": false, "elapsed_ms": 0}
 ```
 
-> **Caution**: Use responsibly. Avoid infinite loops or memory-intensive operations.
+> **Caution**: If the script exceeds `time_budget_ms`, the bridge aborts it cleanly (`success: false, timed_out: true`) without freezing Cheat Engine. Split multi-million-object loops into cursor batches or use `scan_objects` / `start_mem_scan`.
 
 ---
 

@@ -1,8 +1,12 @@
 -- ============================================================================
--- CHEATENGINE MCP BRIDGE v11.6.3 - FORTIFIED EDITION
+-- CHEATENGINE MCP BRIDGE v11.7.0 - FORTIFIED EDITION
 -- ============================================================================
 -- Combines timer-based pipe communication (v10) with complete command set (v8)
 -- This is the PRODUCTION version with all tools for AI-powered reverse engineering
+-- v11.7.0: High-throughput anti-freeze multi-million-object scanner (scan_objects),
+--          native async MemScan lifecycle (start_mem_scan/poll_mem_scan/cancel_mem_scan)
+--          with auto_init_limit guard, evaluate_lua time_budget_ms watchdog,
+--          aob_scan alignment, and get_scan_results offset pagination.
 -- v11.6.0: Safe breakpoint sampling with conditions, one-shot/max-hit limits,
 --          trigger caps, auto-retirement, and protected debugger continuation.
 -- v11.6.1: Added version-aware restart (removed in v11.6.2: synchronous restart can
@@ -28,7 +32,7 @@
 --   _G.CE_MCP_PIPE_NAME = "CE_MCP_Bridge_alt"
 -- so a second CE instance can be paired with `mcp_cheatengine.py --pipe CE_MCP_Bridge_alt`.
 local PIPE_NAME = _G.CE_MCP_PIPE_NAME or "CE_MCP_Bridge_v99"
-local VERSION = "11.6.3"
+local VERSION = "11.7.0"
 local TRANSPORT_VERSION = 1
 local MAX_SCAN_BUDGET = 200000
 -- Hardware breakpoints on a hot instruction produce hits faster than any client can
@@ -115,6 +119,13 @@ end
 serverState.hw_bp_slots = serverState.hw_bp_slots or {}
 serverState.active_watches = serverState.active_watches or {}
 serverState.aa_scripts = serverState.aa_scripts or {}   -- id -> {script, disableInfo}
+serverState.async_scan_generation = serverState.async_scan_generation or 0
+serverState.pending_cancelled_scans = serverState.pending_cancelled_scans or {}
+serverState.rtti_cache = serverState.rtti_cache or { pid = nil, map = {}, count = 0 }
+serverState.scan_pid = serverState.scan_pid or nil
+serverState.scan_vtype = serverState.scan_vtype or nil
+serverState.scan_unicode = serverState.scan_unicode or false
+serverState.scan_case_sensitive = serverState.scan_case_sensitive or false
 
 -- ============================================================================
 -- UTILITY FUNCTIONS
@@ -147,6 +158,17 @@ end
 local function tickDiffMs(now, last)
     if now >= last then return now - last end
     return (0x100000000 - last) + now
+end
+
+-- Throttled UI pump so multi-million-entry scans keep Cheat Engine responsive
+-- without spending most of their time inside Windows message-queue syscalls.
+local function maybePumpUi(lastYieldTick, intervalMs)
+    local now = getTickCount()
+    if tickDiffMs(now, lastYieldTick) >= (intervalMs or 25) then
+        if processMessages then pcall(processMessages) end
+        return getTickCount()
+    end
+    return lastYieldTick
 end
 
 local HEX_BYTE = {}
@@ -433,23 +455,129 @@ local function captureStack(depth)
     return stack
 end
 
--- Destroy scan objects safely to avoid leaking memscan/foundlist across runs.
+-- Destroy or safely retire scan objects to avoid leaking memscan/foundlist
+-- or blocking CE's main thread on an in-flight background MemScan.
+local function countPendingCancelledScans()
+    local total = 0
+    local draining = 0
+    for _, job in pairs(serverState.pending_cancelled_scans) do
+        total = total + 1
+        if job and job.native_terminated ~= true then
+            draining = draining + 1
+        end
+    end
+    return total, draining
+end
+
+local function retireAsyncScanJob(job)
+    if not job then return 0, false, true end
+    local ms = job.memscan
+    local fl = job.foundlist
+    job.foundlist = nil
+    if fl then
+        pcall(function() fl.destroy() end)
+    end
+    if not ms then
+        job.cancelled = true
+        job.state = "cancelled"
+        return 0, true, true
+    end
+    if job.done then
+        job.memscan = nil
+        job.cancelled = true
+        job.state = "cancelled"
+        pcall(function() ms.destroy() end)
+        return 1, true, true
+    end
+    -- Background MemScan is still running: mark cancelled, attempt native
+    -- termination if available, and self-destroy inside OnScanDone instead of
+    -- blocking the GUI thread synchronously.
+    job.cancelled = true
+    local nativeTerminated = false
+    if type(ms.terminateScan) == "function" then
+        local okTerm = pcall(function() ms.terminateScan() end)
+        nativeTerminated = (okTerm == true)
+    end
+    job.native_terminated = nativeTerminated
+    job.state = nativeTerminated and "cancelling" or "draining"
+    local pending = serverState.pending_cancelled_scans
+    pending[job.id] = job
+    pcall(function()
+        ms.OnGuiUpdate = nil
+        ms.OnScanDone = function()
+            job.done = true
+            job.state = "cancelled"
+            pending[job.id] = nil
+            local m = job.memscan
+            job.memscan = nil
+            if m then pcall(function() m.destroy() end) end
+        end
+    end)
+    return 1, false, nativeTerminated
+end
+
 local function cleanupScanObjects()
-    local cleaned = { memscan = 0, foundlist = 0 }
+    local cleaned = { memscan = 0, foundlist = 0, async_cancelled = 0, native_terminated = true, draining = false }
+
+    if serverState.async_scan then
+        local job = serverState.async_scan
+        serverState.async_scan = nil
+        if serverState.scan_foundlist == job.foundlist then
+            serverState.scan_foundlist = nil
+        end
+        if serverState.scan_memscan == job.memscan then
+            serverState.scan_memscan = nil
+        end
+        local hadFl = job.foundlist ~= nil
+        local wasRunning = not job.done
+        local retiredCount, _, nativeTerm = retireAsyncScanJob(job)
+        if hadFl then cleaned.foundlist = cleaned.foundlist + 1 end
+        if retiredCount > 0 then
+            cleaned.memscan = cleaned.memscan + retiredCount
+            cleaned.async_cancelled = 1
+            if wasRunning then
+                cleaned.native_terminated = nativeTerm
+                cleaned.draining = not nativeTerm
+            end
+        end
+    end
 
     if serverState.scan_foundlist then
         pcall(function() serverState.scan_foundlist.destroy() end)
         serverState.scan_foundlist = nil
-        cleaned.foundlist = 1
+        cleaned.foundlist = cleaned.foundlist + 1
     end
 
     if serverState.scan_memscan then
         pcall(function() serverState.scan_memscan.destroy() end)
         serverState.scan_memscan = nil
-        cleaned.memscan = 1
+        cleaned.memscan = cleaned.memscan + 1
     end
 
+    serverState.scan_pid = nil
+    serverState.scan_vtype = nil
+    serverState.scan_unicode = false
+    serverState.scan_case_sensitive = false
     return cleaned
+end
+
+local invalidateScanCaches
+
+local function ensureScanProcessContext()
+    local pid = 0
+    pcall(function() pid = getOpenedProcessID() or 0 end)
+    local expectedPid = nil
+    if serverState.async_scan and serverState.async_scan.pid then
+        expectedPid = serverState.async_scan.pid
+    elseif serverState.scan_pid then
+        expectedPid = serverState.scan_pid
+    end
+    if expectedPid ~= nil and expectedPid ~= pid then
+        cleanupScanObjects()
+        if invalidateScanCaches then invalidateScanCaches() end
+        return false, "Target process changed since scan started; previous scan state cleared"
+    end
+    return true
 end
 
 local function breakpointAddressFromEntry(value)
@@ -688,9 +816,10 @@ local function cleanupZombieState()
         end
     end
 
-    -- 3. Cleanup Scan memory objects
+    -- 3. Cleanup Scan memory objects and cached metadata
     local scanCleaned = cleanupScanObjects()
     cleaned.scans = scanCleaned.memscan + scanCleaned.foundlist
+    if invalidateScanCaches then invalidateScanCaches() end
 
     -- Completed samples can be discarded. Failed active removals stay tracked so
     -- a later cleanup can retry instead of creating invisible zombie breakpoints.
@@ -1316,14 +1445,18 @@ local function compilePatternMatcher(stats)
     }
 end
 
-local function scanAobRange(startAddr, scanSize, stats, limit, timeBudgetMs)
+local function scanAobRange(startAddr, scanSize, stats, limit, timeBudgetMs, alignment)
     local addresses = {}
     local chunkSize = 0x20000
     local patLen = stats.length
     local overlap = math.max(patLen - 1, 0)
     local scanned = 0
     local truncated = false
+    local resumeAddr = nil
     local started = getTickCount()
+    local lastYield = started
+    alignment = math.floor(tonumber(alignment) or 1)
+    if alignment < 1 then alignment = 1 end
 
     local matcher = stats._compiled
     if not matcher then
@@ -1340,6 +1473,7 @@ local function scanAobRange(startAddr, scanSize, stats, limit, timeBudgetMs)
     while scanned < scanSize and #addresses < limit do
         if tickDiffMs(getTickCount(), started) > timeBudgetMs then
             truncated = true
+            resumeAddr = startAddr + scanned
             break
         end
 
@@ -1352,62 +1486,86 @@ local function scanAobRange(startAddr, scanSize, stats, limit, timeBudgetMs)
             local maxIndex = #bytes - patLen + 1
             if maxIndex > chunkSize then maxIndex = chunkSize end
 
-            if anchorVal == nil then
-                for i = 1, maxIndex do
-                    local addr = chunkAddr + i - 1
-                    addresses[#addresses + 1] = {
-                        address = toHex(addr),
-                        value = addr,
-                    }
-                    if #addresses >= limit then break end
-                end
-            elseif fixedCount == 0 then
-                local aStart = 1 + anchorOff
-                local aEnd = maxIndex + anchorOff
-                local addrBase = chunkAddr - anchorOff - 1
-                for a = aStart, aEnd do
-                    if bytes[a] == anchorVal then
-                        local addr = addrBase + a
+            local firstOff = 0
+            if alignment > 1 then
+                firstOff = (alignment - (chunkAddr % alignment)) % alignment
+            end
+            local iStart = 1 + firstOff
+
+            if maxIndex >= iStart then
+                if anchorVal == nil then
+                    for i = iStart, maxIndex, alignment do
+                        local addr = chunkAddr + i - 1
                         addresses[#addresses + 1] = {
                             address = toHex(addr),
                             value = addr,
                         }
-                        if #addresses >= limit then break end
-                    end
-                end
-            else
-                local rel1 = relOffs[1]
-                local val1 = fixedVals[1]
-                local aStart = 1 + anchorOff
-                local aEnd = maxIndex + anchorOff
-                local addrBase = chunkAddr - anchorOff - 1
-                for a = aStart, aEnd do
-                    if bytes[a] == anchorVal and bytes[a + rel1] == val1 then
-                        local matched = true
-                        for k = 2, fixedCount do
-                            if bytes[a + relOffs[k]] ~= fixedVals[k] then
-                                matched = false
-                                break
-                            end
+                        if #addresses >= limit then
+                            resumeAddr = addr + alignment
+                            scanned = math.min(scanSize, resumeAddr - startAddr)
+                            truncated = resumeAddr < (startAddr + scanSize)
+                            break
                         end
-                        if matched then
+                    end
+                elseif fixedCount == 0 then
+                    local aStart = iStart + anchorOff
+                    local aEnd = maxIndex + anchorOff
+                    local addrBase = chunkAddr - anchorOff - 1
+                    for a = aStart, aEnd, alignment do
+                        if bytes[a] == anchorVal then
                             local addr = addrBase + a
                             addresses[#addresses + 1] = {
                                 address = toHex(addr),
                                 value = addr,
                             }
-                            if #addresses >= limit then break end
+                            if #addresses >= limit then
+                                resumeAddr = addr + alignment
+                                scanned = math.min(scanSize, resumeAddr - startAddr)
+                                truncated = resumeAddr < (startAddr + scanSize)
+                                break
+                            end
+                        end
+                    end
+                else
+                    local rel1 = relOffs[1]
+                    local val1 = fixedVals[1]
+                    local aStart = iStart + anchorOff
+                    local aEnd = maxIndex + anchorOff
+                    local addrBase = chunkAddr - anchorOff - 1
+                    for a = aStart, aEnd, alignment do
+                        if bytes[a] == anchorVal and bytes[a + rel1] == val1 then
+                            local matched = true
+                            for k = 2, fixedCount do
+                                if bytes[a + relOffs[k]] ~= fixedVals[k] then
+                                    matched = false
+                                    break
+                                end
+                            end
+                            if matched then
+                                local addr = addrBase + a
+                                addresses[#addresses + 1] = {
+                                    address = toHex(addr),
+                                    value = addr,
+                                }
+                                if #addresses >= limit then
+                                    resumeAddr = addr + alignment
+                                    scanned = math.min(scanSize, resumeAddr - startAddr)
+                                    truncated = resumeAddr < (startAddr + scanSize)
+                                    break
+                                end
+                            end
                         end
                     end
                 end
             end
         end
 
+        if resumeAddr ~= nil then break end
         scanned = scanned + chunkSize
-        if processMessages then pcall(processMessages) end
+        lastYield = maybePumpUi(lastYield, 25)
     end
 
-    return addresses, math.min(scanned, scanSize), truncated
+    return addresses, math.min(scanned, scanSize), truncated, resumeAddr
 end
 
 local function hasFlag(value, flag)
@@ -1471,16 +1629,44 @@ end
 -- and stamp the cache AFTER enumeration so slow VirtualQueryEx calls do not
 -- immediately expire their own cache entry.
 local REGION_CACHE_TTL_MS = 15000
-local regionCache = { regions = nil, readable = nil, pid = nil, at = 0 }
+local regionCache = { regions = nil, readable = nil, writable = nil, executable = nil, pid = nil, at = 0 }
+local MODULE_CACHE_TTL_MS = 15000
+local moduleRangesCache = { pid = nil, at = 0, list = {}, minBase = math.huge, maxEnd = -math.huge }
 
-local function getSortedMemoryRegions(forceRefresh, readableOnly)
+invalidateScanCaches = function()
+    regionCache.regions = nil
+    regionCache.readable = nil
+    regionCache.writable = nil
+    regionCache.executable = nil
+    regionCache.pid = nil
+    regionCache.at = 0
+    moduleRangesCache.pid = nil
+    moduleRangesCache.at = 0
+    moduleRangesCache.list = {}
+    moduleRangesCache.minBase = math.huge
+    moduleRangesCache.maxEnd = -math.huge
+    if serverState.rtti_cache then
+        serverState.rtti_cache.pid = nil
+        serverState.rtti_cache.map = {}
+        serverState.rtti_cache.count = 0
+    end
+end
+
+local function selectRegionListFromCache(mode)
+    if mode == true or mode == "readable" then return regionCache.readable end
+    if mode == "writable" then return regionCache.writable end
+    if mode == "executable" then return regionCache.executable end
+    return regionCache.regions
+end
+
+local function getSortedMemoryRegions(forceRefresh, mode)
     local pid = getOpenedProcessID() or 0
     local now = getTickCount()
     local age = tickDiffMs(now, regionCache.at)
 
     if (not forceRefresh) and regionCache.regions and regionCache.pid == pid
        and age < REGION_CACHE_TTL_MS then
-        return readableOnly and regionCache.readable or regionCache.regions
+        return selectRegionListFromCache(mode)
     end
 
     local ok, regions = pcall(enumMemoryRegions)
@@ -1504,19 +1690,23 @@ local function getSortedMemoryRegions(forceRefresh, readableOnly)
         end)
     end
 
-    local readable = {}
+    local readable, writable, executable = {}, {}, {}
     for i = 1, #regions do
         local r = regions[i]
         if isReadableCommittedRegion(r) then
             readable[#readable + 1] = r
+            if regionHasWrite(r) then writable[#writable + 1] = r end
+            if regionHasExecute(r) then executable[#executable + 1] = r end
         end
     end
 
     regionCache.regions = regions
     regionCache.readable = readable
+    regionCache.writable = writable
+    regionCache.executable = executable
     regionCache.pid = pid
     regionCache.at = getTickCount()
-    return readableOnly and readable or regions
+    return selectRegionListFromCache(mode)
 end
 
 local function findFirstRegionIndexForCursor(regions, cursor)
@@ -1560,7 +1750,14 @@ local function chooseScanWindow(params)
     end
 
     local cursor = explicitStart or parseAddressValue(params.cursor) or 0
-    local regions, regionErr = getSortedMemoryRegions(params.refresh == true, true)
+    local prot = tostring(params.protection or "")
+    local cacheMode = "readable"
+    if prot:find("%+W") and not prot:find("%-W") then
+        cacheMode = "writable"
+    elseif prot:find("%+X") and not prot:find("%-X") then
+        cacheMode = "executable"
+    end
+    local regions, regionErr = getSortedMemoryRegions(params.refresh == true, cacheMode)
     if not regions then
         return nil, regionErr or "enumMemoryRegions failed"
     end
@@ -1642,8 +1839,8 @@ local function runPatternScan(params, stats, limit, timeBudgetMs)
             break
         end
 
-        local found, scanned, windowTruncated =
-            scanAobRange(window.start, window.size, stats, limit - #results, remainingBudget)
+        local found, scanned, windowTruncated, resumeAddr =
+            scanAobRange(window.start, window.size, stats, limit - #results, remainingBudget, params.alignment)
 
         for _, item in ipairs(found) do
             results[#results + 1] = item
@@ -1652,8 +1849,11 @@ local function runPatternScan(params, stats, limit, timeBudgetMs)
         scannedTotal = scannedTotal + scanned
         windowsScanned = windowsScanned + 1
         truncated = truncated or windowTruncated or window.truncated
+        if resumeAddr ~= nil then
+            nextStart = resumeAddr
+        end
 
-        if #results >= limit or window.explicit or windowTruncated then
+        if #results >= limit or window.explicit or windowTruncated or resumeAddr ~= nil then
             stoppedForGoodReason = true
             break
         end
@@ -1722,6 +1922,11 @@ local function cmd_aob_scan(params)
 
     limit = math.min(math.max(limit, 1), 1000)
     timeBudgetMs = math.min(math.max(timeBudgetMs, 100), 10000)
+    local alignment = math.floor(tonumber(params.alignment) or 1)
+    if alignment ~= 1 and alignment ~= 2 and alignment ~= 4 and alignment ~= 8 and alignment ~= 16 then
+        return { success = false, error = "alignment must be 1, 2, 4, 8, or 16", pattern = pattern }
+    end
+    params.alignment = alignment
 
     if scanSize then
         scanSize = math.min(scanSize, maxBoundedSize)
@@ -1823,6 +2028,10 @@ local function cmd_scan_all(params)
 
     serverState.scan_memscan = ms
     serverState.scan_foundlist = fl
+    serverState.scan_pid = getOpenedProcessID() or 0
+    serverState.scan_vtype = vtype
+    serverState.scan_unicode = false
+    serverState.scan_case_sensitive = false
 
     return {
         success = true,
@@ -1836,30 +2045,659 @@ local function cmd_scan_all(params)
     }
 end
 
-local function cmd_get_scan_results(params)
-    local max = math.min(math.max(math.floor(tonumber(params.max) or 100), 1), 10000)
-    
-    if not serverState.scan_foundlist then 
-        return { success = false, error = "No scan results. Run scan_all first." } 
+local MAX_AUTO_INIT_FOUNDLIST = 500000
+
+local function resolveMemScanVarType(vtype, is64)
+    local t = tostring(vtype or "dword"):lower()
+    if t == "byte" then return vtByte, t, false
+    elseif t == "word" or t == "2bytes" then return vtWord, "word", false
+    elseif t == "dword" or t == "4bytes" then return vtDword, "dword", false
+    elseif t == "qword" or t == "8bytes" then return vtQword, "qword", false
+    elseif t == "pointer" then
+        if is64 then return vtQword, "qword", false end
+        return vtDword, "dword", false
+    elseif t == "float" or t == "single" then return vtSingle, "float", false
+    elseif t == "double" then return vtDouble, "double", false
+    elseif t == "string" then return vtString, "string", false
+    elseif t == "wstring" or t == "unicode" then return vtString, "wstring", true
+    elseif t == "aob" or t == "bytearray" then return vtByteArray, "bytearray", false
     end
-    
+    return nil, t, false
+end
+
+local function resolveMemScanAlignment(alignment, vtypeName)
+    local align = alignment
+    if align == nil then
+        if vtypeName == "qword" or vtypeName == "double" then align = 8
+        elseif vtypeName == "dword" or vtypeName == "float" then align = 4
+        elseif vtypeName == "word" then align = 2
+        else align = 1 end
+    else
+        align = parseIntegerValue(align)
+        if align == nil then return nil, nil, nil end
+    end
+    if align == 1 then
+        return fsmNotAligned, "1", 1
+    end
+    if align ~= 2 and align ~= 4 and align ~= 8 and align ~= 16 then
+        return nil, nil, nil
+    end
+    -- CE parses FastScanParameter as hexadecimal ("10" = 16, not "16" = 22).
+    return fsmAligned, string.format("%X", align), align
+end
+
+local function normalizeMemScanPair(val1, val2, vtypeName, explicitHex)
+    local isHex = explicitHex == true
+    if vtypeName == "bytearray" then
+        return (val1 ~= nil and tostring(val1) or nil), (val2 ~= nil and tostring(val2) or nil), true, nil
+    end
+    local isIntType = (vtypeName == "byte" or vtypeName == "word" or vtypeName == "dword" or vtypeName == "qword")
+    if not isIntType then
+        return (val1 ~= nil and tostring(val1) or nil), (val2 ~= nil and tostring(val2) or nil), isHex, nil
+    end
+
+    local function stripHexPrefix(v)
+        if v == nil then return nil end
+        local s = tostring(v)
+        local body = s:match("^%s*0[xX](%x+)%s*$")
+        return body or s
+    end
+
+    if isHex then
+        return stripHexPrefix(val1), stripHexPrefix(val2), true, nil
+    end
+
+    local hasHex1 = (type(val1) == "string" and val1:match("^%s*[+-]?0[xX]%x+%s*$") ~= nil)
+    local hasHex2 = (type(val2) == "string" and val2:match("^%s*[+-]?0[xX]%x+%s*$") ~= nil)
+    if not (hasHex1 or hasHex2) then
+        return (val1 ~= nil and tostring(val1) or nil), (val2 ~= nil and tostring(val2) or nil), false, nil
+    end
+
+    -- Mixed or 0x-prefixed integer bounds: normalize BOTH endpoints to the same radix
+    -- so CE's single isHexadecimalInput flag never misinterprets a decimal partner bound.
+    local n1 = (val1 ~= nil) and parseIntegerValue(val1) or nil
+    local n2 = (val2 ~= nil) and parseIntegerValue(val2) or nil
+    if (val1 ~= nil and n1 == nil) or (val2 ~= nil and n2 == nil) then
+        return nil, nil, false, "Invalid integer bound for hexadecimal/mixed-radix scan"
+    end
+    if (n1 ~= nil and n1 < 0) or (n2 ~= nil and n2 < 0) then
+        return (n1 ~= nil and tostring(n1) or nil), (n2 ~= nil and tostring(n2) or nil), false, nil
+    end
+    return (n1 ~= nil and string.format("%X", n1) or nil),
+           (n2 ~= nil and string.format("%X", n2) or nil),
+           true,
+           nil
+end
+
+local function readMemScanProgress(ms)
+    if not ms or type(ms.getProgress) ~= "function" then
+        return nil
+    end
+    local ok, p = pcall(function() return ms.getProgress() end)
+    if not ok or type(p) ~= "table" then return nil end
+    local total = tonumber(p.TotalAddressesToScan or 0) or 0
+    local current = tonumber(p.CurrentlyScanned or 0) or 0
+    local found = tonumber(p.ResultsFound or 0) or 0
+    local pct = (total > 0) and math.min(100.0, (current / total) * 100.0) or nil
+    return {
+        total_addresses = total,
+        currently_scanned = current,
+        results_found = found,
+        percent = pct,
+    }
+end
+
+local function attachAsyncScanCallbacks(ms, job)
+    pcall(function()
+        ms.OnGuiUpdate = function(_, total, current, found)
+            if job.cancelled or serverState.async_scan ~= job then return end
+            local f = tonumber(found)
+            if f and f > (job.peak_results_found or 0) then
+                job.peak_results_found = f
+            end
+        end
+    end)
+    pcall(function()
+        ms.OnScanDone = function()
+            if job.cancelled or serverState.async_scan ~= job then return end
+            local p = readMemScanProgress(ms)
+            if p and p.results_found and p.results_found > (job.peak_results_found or 0) then
+                job.peak_results_found = p.results_found
+            end
+            job.done = true
+            job.state = "done"
+            job.completed_at = getTickCount()
+        end
+    end)
+end
+
+local function pumpUntilScanDone(job, waitMs)
+    if waitMs <= 0 or job.done then return end
+    local waitStart = getTickCount()
+    while (not job.done) and tickDiffMs(getTickCount(), waitStart) < waitMs do
+        local p = readMemScanProgress(job.memscan)
+        if p and p.results_found and p.results_found > (job.peak_results_found or 0) then
+            job.peak_results_found = p.results_found
+        end
+        if processMessages then pcall(processMessages) end
+        if job.done then break end
+        if sleep then pcall(sleep, 10) end
+    end
+end
+
+local function finalizeAsyncScanJob(job, forceInit, autoInitLimit)
+    local ms = job.memscan
+    local progress = readMemScanProgress(ms)
+    local elapsedMs = tickDiffMs(job.completed_at or getTickCount(), job.started_at)
+
+    if not job.done then
+        if progress and progress.results_found and progress.results_found > (job.peak_results_found or 0) then
+            job.peak_results_found = progress.results_found
+        end
+        return {
+            success = true,
+            job_id = job.id,
+            status = "running",
+            elapsed_ms = elapsedMs,
+            progress = progress,
+            peak_results_found = job.peak_results_found,
+            foundlist_initialized = false,
+            note = "Native multi-threaded MemScan running in background; call poll_mem_scan or cancel_mem_scan",
+        }
+    end
+
+    if not job.finalized then
+        pcall(function() ms.waitTillDone() end)
+        job.finalized = true
+        serverState.scan_memscan = ms
+    end
+
+    if job.only_one then
+        local okRes, onlyAddr = pcall(function()
+            if type(ms.getOnlyResult) == "function" then return ms.getOnlyResult() end
+            return ms.Result
+        end)
+        local foundAddr = (okRes and onlyAddr and onlyAddr ~= 0) and onlyAddr or nil
+        return {
+            success = true,
+            job_id = job.id,
+            status = "done",
+            only_one = true,
+            found = foundAddr ~= nil,
+            address = foundAddr and toHex(foundAddr) or nil,
+            value = foundAddr,
+            elapsed_ms = elapsedMs,
+            progress = progress,
+            foundlist_initialized = false,
+        }
+    end
+
+    -- On CE 7.5, TMemScan.GetProgress sums live scanner threads which are cleared
+    -- before OnScanDone fires, so post-completion ResultsFound can read 0 even when
+    -- millions of addresses matched. Track peak live progress and defer eager
+    -- FoundList initialization whenever the final count is unknown on a large range.
+    local observedPeak = job.peak_results_found
+    local postFound = progress and progress.results_found or nil
+    local estimatedFound = nil
+    if (observedPeak ~= nil and observedPeak > 0) or (postFound ~= nil and postFound > 0) then
+        estimatedFound = math.max(observedPeak or 0, postFound or 0)
+    end
+
+    local fl = job.foundlist or serverState.scan_foundlist
+    local initialized = fl ~= nil
+    local count = nil
+    local initSkippedReason = nil
+
+    if initialized then
+        local okCnt, cnt = pcall(function() return fl.getCount() end)
+        if okCnt then count = cnt end
+    else
+        local limit = math.min(math.max(math.floor(tonumber(autoInitLimit) or MAX_AUTO_INIT_FOUNDLIST), 0), 5000000)
+        local rangeBytes = (job.end_address and job.start_address) and (job.end_address - job.start_address + 1) or math.huge
+        local maxPossibleHits = math.ceil(rangeBytes / math.max(job.alignment or 1, 1))
+        local canAutoInit = false
+
+        if forceInit then
+            canAutoInit = true
+        elseif job.scan_option == "unknown" then
+            canAutoInit = false
+            initSkippedReason = "Initial unknown-value scan completed; skipped eager FoundList.initialize() to prevent CE freeze. Narrow with next_scan or call poll_mem_scan(force_initialize=true)."
+        elseif estimatedFound ~= nil and estimatedFound > limit then
+            canAutoInit = false
+            initSkippedReason = string.format(
+                "Observed %d results (> auto_init_limit %d); skipped eager FoundList.initialize() to prevent CE freeze. Narrow with next_scan or call poll_mem_scan(force_initialize=true).",
+                estimatedFound, limit
+            )
+        elseif estimatedFound ~= nil and estimatedFound <= limit then
+            canAutoInit = true
+        elseif maxPossibleHits <= limit and limit > 0 then
+            -- Bounded small scan window: even worst-case hit count fits safely within auto_init_limit.
+            canAutoInit = true
+        else
+            canAutoInit = false
+            initSkippedReason = string.format(
+                "Completed large-range MemScan with unknown post-completion count (CE resets GetProgress().ResultsFound after OnScanDone); skipped eager FoundList.initialize() (auto_init_limit=%d) to prevent CE freeze. Narrow with next_scan or call poll_mem_scan(force_initialize=true).",
+                limit
+            )
+        end
+
+        if canAutoInit then
+            local newFl = nil
+            local okFl, flErr = pcall(function()
+                newFl = createFoundList(ms)
+                if not newFl then error("createFoundList returned nil") end
+                newFl.initialize()
+                count = newFl.getCount()
+            end)
+            if okFl then
+                job.foundlist = newFl
+                serverState.scan_foundlist = newFl
+                initialized = true
+            else
+                if newFl then pcall(function() newFl.destroy() end) end
+                return {
+                    success = false,
+                    job_id = job.id,
+                    status = "error",
+                    error = "FoundList initialize failed: " .. tostring(flErr),
+                    elapsed_ms = elapsedMs,
+                    progress = progress,
+                }
+            end
+        else
+            count = estimatedFound
+        end
+    end
+
+    local reportedResultsFound = initialized and count or estimatedFound
+    return {
+        success = true,
+        job_id = job.id,
+        status = "done",
+        count = count,
+        results_found = reportedResultsFound,
+        count_authoritative = initialized,
+        foundlist_initialized = initialized,
+        start_address = toHex(job.start_address),
+        end_address = toHex(job.end_address),
+        alignment = job.alignment,
+        elapsed_ms = elapsedMs,
+        progress = progress,
+        hint = initSkippedReason,
+    }
+end
+
+local function cmd_start_mem_scan(params)
+    local pid = getOpenedProcessID() or 0
+    if pid <= 0 then
+        return { success = false, error = "No process attached" }
+    end
+
+    local pendingTotal, pendingDraining = countPendingCancelledScans()
+    if pendingDraining > 0 or pendingTotal >= 2 then
+        return {
+            success = false,
+            error = "A previously released MemScan is still draining in CE (pending_cancelled_scans=" .. tostring(pendingTotal) .. "). Wait until poll_mem_scan reports pending_cancelled_scans=0 before starting another full-process scan.",
+            pending_cancelled_scans = pendingTotal,
+            draining = pendingDraining > 0,
+        }
+    end
+
+    if serverState.async_scan and not serverState.async_scan.done then
+        local activeMs = serverState.async_scan.memscan
+        local canTerminate = activeMs and (type(activeMs.terminateScan) == "function")
+        if params.replace == true then
+            if not canTerminate then
+                return {
+                    success = false,
+                    error = "Cannot replace in-flight MemScan (job_id=" .. tostring(serverState.async_scan.id) .. ") because this Cheat Engine version does not expose MemScan.terminateScan; wait for poll_mem_scan status='done' or call cancel_mem_scan and wait until pending_cancelled_scans=0.",
+                    job_id = serverState.async_scan.id,
+                    status = "running",
+                    draining = false,
+                }
+            end
+            cleanupScanObjects()
+        else
+            return {
+                success = false,
+                error = "A background MemScan is already running (job_id=" .. tostring(serverState.async_scan.id) .. "). Call poll_mem_scan, cancel_mem_scan, or pass replace=true.",
+                job_id = serverState.async_scan.id,
+                status = "running",
+            }
+        end
+    end
+
+    local is64 = false
+    pcall(function() is64 = targetIs64Bit() == true end)
+
+    local varType, vtypeName, isUnicode = resolveMemScanVarType(params.type, is64)
+    if not varType then
+        return { success = false, error = "Unknown scan type: " .. tostring(params.type) }
+    end
+
+    local scanOptName = tostring(params.scan_option or "exact"):lower()
+    local scanOpt
+    local needsValue1 = true
+    local needsValue2 = false
+    if scanOptName == "exact" then scanOpt = soExactValue
+    elseif scanOptName == "unknown" then scanOpt = soUnknownValue; needsValue1 = false
+    elseif scanOptName == "bigger" then scanOpt = soBiggerThan
+    elseif scanOptName == "smaller" then scanOpt = soSmallerThan
+    elseif scanOptName == "between" then scanOpt = soValueBetween; needsValue2 = true
+    else
+        return { success = false, error = "Unknown scan_option: " .. tostring(params.scan_option) }
+    end
+
+    if scanOpt == nil then
+        return { success = false, error = "Cheat Engine scan option constant unavailable for: " .. scanOptName }
+    end
+
+    if needsValue1 and (params.value == nil or params.value == "") then
+        return { success = false, error = "scan_option '" .. scanOptName .. "' requires a value" }
+    end
+    if needsValue2 and (params.value2 == nil or params.value2 == "") then
+        return { success = false, error = "scan_option 'between' requires value2" }
+    end
+
+    local alignType, alignParam, alignNum = resolveMemScanAlignment(params.alignment, vtypeName)
+    if not alignType then
+        return { success = false, error = "alignment must be 1, 2, 4, 8, or 16" }
+    end
+
+    local defaultEnd = is64 and 0x7FFFFFFFFFFF or 0xFFFFFFFF
+
+    local startAddr = 0
+    if params.start_address ~= nil and params.start_address ~= "" then
+        startAddr = parseAddressValue(params.start_address)
+        if not startAddr then
+            return { success = false, error = "Invalid start_address: " .. tostring(params.start_address) }
+        end
+    end
+
+    local endAddr = defaultEnd
+    if params.end_address ~= nil and params.end_address ~= "" then
+        endAddr = parseAddressValue(params.end_address)
+        if not endAddr then
+            return { success = false, error = "Invalid end_address: " .. tostring(params.end_address) }
+        end
+    elseif params.size ~= nil and tonumber(params.size) and tonumber(params.size) > 0 then
+        endAddr = startAddr + math.floor(tonumber(params.size)) - 1
+    end
+
+    if endAddr < startAddr then
+        return { success = false, error = "end_address must be >= start_address" }
+    end
+
+    local input1, input2, isHex, normErr = normalizeMemScanPair(
+        needsValue1 and params.value or nil,
+        needsValue2 and params.value2 or nil,
+        vtypeName,
+        params.hex == true
+    )
+    if normErr then
+        return { success = false, error = normErr }
+    end
+
+    local protect = tostring(params.protection or "+W-C")
+    local onlyOne = params.only_one == true
+    local caseSensitive = params.case_sensitive == true
+    local waitMs = math.min(math.max(math.floor(tonumber(params.wait_ms) or 2000), 0), 10000)
+    local forceInit = params.force_initialize == true
+    local autoInitLimit = params.auto_init_limit
+
+    cleanupScanObjects()
+
+    local okCreate, ms = pcall(createMemScan)
+    if not okCreate or not ms then
+        return { success = false, error = "Failed to create MemScan: " .. tostring(ms) }
+    end
+
+    if params.mem_private ~= nil or params.mem_image ~= nil or params.mem_mapped ~= nil then
+        if type(ms.setSpecialScanOptionsOverride) ~= "function" then
+            pcall(function() ms.destroy() end)
+            return {
+                success = false,
+                error = "This Cheat Engine version does not support MemScan.setSpecialScanOptionsOverride; cannot apply mem_private/mem_image/mem_mapped filter",
+            }
+        end
+        local opts = {}
+        if params.mem_private ~= nil then opts.MEM_PRIVATE = params.mem_private == true end
+        if params.mem_image ~= nil then opts.MEM_IMAGE = params.mem_image == true end
+        if params.mem_mapped ~= nil then opts.MEM_MAPPED = params.mem_mapped == true end
+        local okOverride, overrideErr = pcall(function() ms.setSpecialScanOptionsOverride(opts) end)
+        if not okOverride then
+            pcall(function() ms.destroy() end)
+            return { success = false, error = "setSpecialScanOptionsOverride failed: " .. tostring(overrideErr) }
+        end
+    end
+
+    if onlyOne then
+        pcall(function()
+            if type(ms.setOnlyOneResult) == "function" then
+                ms.setOnlyOneResult(true)
+            else
+                ms.OnlyOneResult = true
+            end
+        end)
+    end
+
+    serverState.async_scan_generation = (serverState.async_scan_generation or 0) + 1
+    local job = {
+        id = serverState.async_scan_generation,
+        pid = pid,
+        memscan = ms,
+        foundlist = nil,
+        done = false,
+        finalized = false,
+        cancelled = false,
+        state = "running",
+        scan_option = scanOptName,
+        only_one = onlyOne,
+        is_unicode = isUnicode,
+        case_sensitive = caseSensitive,
+        start_address = startAddr,
+        end_address = endAddr,
+        alignment = alignNum,
+        peak_results_found = nil,
+        started_at = getTickCount(),
+        completed_at = nil,
+    }
+    serverState.async_scan = job
+    serverState.scan_pid = pid
+    serverState.scan_vtype = vtypeName
+    serverState.scan_unicode = isUnicode
+    serverState.scan_case_sensitive = caseSensitive
+
+    attachAsyncScanCallbacks(ms, job)
+
+    local okStart, startErr = pcall(function()
+        ms.firstScan(
+            scanOpt, varType, rtRounded,
+            needsValue1 and input1 or "",
+            needsValue2 and input2 or nil,
+            startAddr, endAddr,
+            protect, alignType, alignParam,
+            isHex, false, isUnicode, caseSensitive
+        )
+    end)
+
+    if not okStart then
+        serverState.async_scan = nil
+        serverState.scan_pid = nil
+        serverState.scan_vtype = nil
+        serverState.scan_unicode = false
+        serverState.scan_case_sensitive = false
+        pcall(function() ms.destroy() end)
+        return { success = false, error = "start_mem_scan failed: " .. tostring(startErr) }
+    end
+
+    pumpUntilScanDone(job, waitMs)
+    return finalizeAsyncScanJob(job, forceInit, autoInitLimit)
+end
+
+local function cmd_poll_mem_scan(params)
+    local ctxOk, ctxErr = ensureScanProcessContext()
+    if not ctxOk then
+        return { success = false, status = "idle", error = ctxErr }
+    end
+    local job = serverState.async_scan
+    if not job then
+        local pendingTotal, pendingDraining = countPendingCancelledScans()
+        return {
+            success = true,
+            status = "idle",
+            foundlist_initialized = serverState.scan_foundlist ~= nil,
+            pending_cancelled_scans = pendingTotal,
+            draining_scans = pendingDraining,
+        }
+    end
+    local waitMs = math.min(math.max(math.floor(tonumber(params.wait_ms) or 0), 0), 10000)
+    pumpUntilScanDone(job, waitMs)
+    return finalizeAsyncScanJob(job, params.force_initialize == true, params.auto_init_limit)
+end
+
+local function cmd_cancel_mem_scan(params)
+    local job = serverState.async_scan
+    if not job and not serverState.scan_memscan and not serverState.scan_foundlist then
+        local pendingTotal, pendingDraining = countPendingCancelledScans()
+        return {
+            success = true,
+            cancelled = false,
+            released = false,
+            draining = pendingDraining > 0,
+            pending_cancelled_scans = pendingTotal,
+            message = pendingDraining > 0
+                and "No active scan, but a previously released scan is still draining in CE"
+                or "No active or retained scan objects",
+        }
+    end
+    local wasRunning = job ~= nil and not job.done
+    local cleaned = cleanupScanObjects()
+    local pendingTotal, pendingDraining = countPendingCancelledScans()
+    local nativeTerminated = (not wasRunning) or (cleaned.native_terminated == true)
+    local isDraining = wasRunning and (not nativeTerminated)
+    return {
+        success = true,
+        cancelled = nativeTerminated,
+        released = true,
+        was_running = wasRunning,
+        native_terminated = nativeTerminated,
+        draining = isDraining,
+        released_scan_objects = cleaned.memscan + cleaned.foundlist,
+        pending_cancelled_scans = pendingTotal,
+        note = isDraining
+            and "Cheat Engine does not expose MemScan.terminateScan; scan handle was detached and is draining in the background until OnScanDone self-destroys it."
+            or nil,
+    }
+end
+
+local function cmd_get_scan_results(params)
+    local ctxOk, ctxErr = ensureScanProcessContext()
+    if not ctxOk then
+        return { success = false, error = ctxErr }
+    end
+    if serverState.async_scan and not serverState.async_scan.done then
+        return { success = false, error = "Background MemScan is still running; wait for poll_mem_scan status='done' first." }
+    end
+
+    local max = math.min(math.max(math.floor(tonumber(params.max) or 100), 1), 10000)
+    local offset = math.max(math.floor(tonumber(params.offset) or 0), 0)
+    local timeBudgetMs = math.min(math.max(math.floor(tonumber(params.time_budget_ms) or 3000), 100), 10000)
+
+    if not serverState.scan_foundlist and serverState.async_scan and serverState.async_scan.done then
+        local res = finalizeAsyncScanJob(serverState.async_scan, params.force_initialize == true, params.auto_init_limit)
+        if not res.success then return res end
+        if not res.foundlist_initialized then
+            return {
+                success = false,
+                error = res.hint or "FoundList is not initialized yet",
+                results_found = res.results_found,
+                foundlist_initialized = false,
+            }
+        end
+    elseif not serverState.scan_foundlist and serverState.scan_memscan then
+        local progress = readMemScanProgress(serverState.scan_memscan)
+        local resultsFound = progress and progress.results_found or nil
+        local limit = math.min(math.max(math.floor(tonumber(params.auto_init_limit) or MAX_AUTO_INIT_FOUNDLIST), 0), 5000000)
+        if params.force_initialize ~= true and resultsFound ~= nil and resultsFound > limit then
+            return {
+                success = false,
+                error = string.format(
+                    "Found %d results (> auto_init_limit %d); narrow with next_scan or call get_scan_results(force_initialize=true).",
+                    resultsFound, limit
+                ),
+                results_found = resultsFound,
+                foundlist_initialized = false,
+            }
+        end
+        local newFl = nil
+        local okFl, flErr = pcall(function()
+            newFl = createFoundList(serverState.scan_memscan)
+            if not newFl then error("createFoundList returned nil") end
+            newFl.initialize()
+        end)
+        if not okFl then
+            if newFl then pcall(function() newFl.destroy() end) end
+            return { success = false, error = "FoundList initialize failed: " .. tostring(flErr) }
+        end
+        serverState.scan_foundlist = newFl
+    end
+
+    if not serverState.scan_foundlist then
+        return { success = false, error = "No scan results. Run scan_all or start_mem_scan first." }
+    end
+
     local fl = serverState.scan_foundlist
+    local total = fl.getCount()
+    if offset >= total then
+        return {
+            success = true,
+            results = {},
+            total = total,
+            offset = offset,
+            returned = 0,
+            next_offset = total,
+            truncated = false,
+        }
+    end
+
     local results = {}
-    local count = math.min(fl.getCount(), max)
-    
-    for i = 0, count - 1 do
+    local endIdx = math.min(total - 1, offset + max - 1)
+    local started = getTickCount()
+    local lastYield = started
+    local truncatedByBudget = false
+    local lastReadIdx = offset - 1
+
+    for i = offset, endIdx do
+        if i > offset and (i - offset) % 256 == 0 then
+            if tickDiffMs(getTickCount(), started) > timeBudgetMs then
+                truncatedByBudget = true
+                break
+            end
+            lastYield = maybePumpUi(lastYield, 25)
+        end
         -- IMPORTANT: Ensure address has 0x prefix for consistency with all other commands
         local addrStr = fl.getAddress(i)
         if addrStr and not addrStr:match("^0x") and not addrStr:match("^0X") then
             addrStr = "0x" .. addrStr
         end
-        table.insert(results, { 
-            address = addrStr, 
-            value = fl.getValue(i) 
-        })
+        results[#results + 1] = {
+            address = addrStr,
+            value = fl.getValue(i)
+        }
+        lastReadIdx = i
     end
-    
-    return { success = true, results = results, total = fl.getCount(), returned = count }
+
+    local nextOffset = lastReadIdx + 1
+    return {
+        success = true,
+        results = results,
+        total = total,
+        offset = offset,
+        returned = #results,
+        next_offset = nextOffset,
+        truncated = truncatedByBudget or (nextOffset < total),
+    }
 end
 
 -- ============================================================================
@@ -1867,15 +2705,36 @@ end
 -- ============================================================================
 
 local function cmd_next_scan(params)
+    local ctxOk, ctxErr = ensureScanProcessContext()
+    if not ctxOk then
+        return { success = false, error = ctxErr }
+    end
+    if serverState.async_scan and not serverState.async_scan.done then
+        return { success = false, error = "Background MemScan is still running; wait for poll_mem_scan status='done' first." }
+    end
+    if serverState.async_scan and serverState.async_scan.only_one then
+        return { success = false, error = "Cannot run next_scan on an only_one scan; start a regular MemScan instead." }
+    end
+    if not serverState.scan_memscan and serverState.async_scan and serverState.async_scan.done and serverState.async_scan.memscan then
+        local doneJob = serverState.async_scan
+        if not doneJob.finalized then
+            pcall(function() doneJob.memscan.waitTillDone() end)
+            doneJob.finalized = true
+        end
+        serverState.scan_memscan = doneJob.memscan
+    end
+
     local value = params.value
-    local scanType = params.scan_type or "exact"
+    local value2 = params.value2
+    local scanType = tostring(params.scan_type or "exact"):lower()
 
     if not serverState.scan_memscan then
-        return { success = false, error = "No previous scan. Run scan_all first." }
+        return { success = false, error = "No previous scan. Run scan_all or start_mem_scan first." }
     end
 
     local scanOpt
     local needsValue = false
+    local needsValue2 = false
     if scanType == "exact" then scanOpt = soExactValue; needsValue = true
     elseif scanType == "increased" then scanOpt = soIncreasedValue
     elseif scanType == "decreased" then scanOpt = soDecreasedValue
@@ -1883,6 +2742,7 @@ local function cmd_next_scan(params)
     elseif scanType == "unchanged" then scanOpt = soUnchanged
     elseif scanType == "bigger" then scanOpt = soBiggerThan; needsValue = true
     elseif scanType == "smaller" then scanOpt = soSmallerThan; needsValue = true
+    elseif scanType == "between" then scanOpt = soValueBetween; needsValue = true; needsValue2 = true
     else
         return { success = false, error = "Unknown scan_type: " .. tostring(scanType) }
     end
@@ -1890,19 +2750,78 @@ local function cmd_next_scan(params)
     if needsValue and value == nil then
         return { success = false, error = "scan_type '" .. scanType .. "' requires a value" }
     end
+    if needsValue2 and value2 == nil then
+        return { success = false, error = "scan_type 'between' requires value2" }
+    end
+
+    local activeVtype = serverState.scan_vtype or "dword"
+    local isUnicode = serverState.scan_unicode == true
+    local caseSensitive = serverState.scan_case_sensitive == true
+    local input1, input2, isHex, normErr = normalizeMemScanPair(
+        needsValue and value or nil,
+        needsValue2 and value2 or nil,
+        activeVtype,
+        params.hex == true
+    )
+    if normErr then
+        return { success = false, error = normErr }
+    end
 
     local ms = serverState.scan_memscan
+    if serverState.scan_foundlist then
+        pcall(function() serverState.scan_foundlist.destroy() end)
+        serverState.scan_foundlist = nil
+    end
+
+    -- When refining a full-process async MemScan, stay on the non-blocking
+    -- background job lifecycle instead of blocking CE's main thread inside waitTillDone().
+    local job = serverState.async_scan
+    if job and job.memscan == ms then
+        local waitMs = math.min(math.max(math.floor(tonumber(params.wait_ms) or 2000), 0), 10000)
+        local forceInit = params.force_initialize == true
+        local autoInitLimit = params.auto_init_limit
+
+        job.foundlist = nil
+        job.done = false
+        job.finalized = false
+        job.state = "running"
+        job.scan_option = scanType
+        job.peak_results_found = nil
+        job.started_at = getTickCount()
+        job.completed_at = nil
+        attachAsyncScanCallbacks(ms, job)
+
+        local okNext, nextErr = pcall(function()
+            ms.nextScan(
+                scanOpt, rtRounded,
+                needsValue and input1 or nil,
+                needsValue2 and input2 or nil,
+                isHex, false, isUnicode, caseSensitive, false
+            )
+        end)
+        if not okNext then
+            job.done = true
+            job.finalized = true
+            job.state = "error"
+            return { success = false, error = "next_scan failed: " .. tostring(nextErr) }
+        end
+
+        pumpUntilScanDone(job, waitMs)
+        return finalizeAsyncScanJob(job, forceInit, autoInitLimit)
+    end
+
+    -- Synchronous refinement for small capped scan_all windows (<= 200 KB).
     local okScan, scanErr = pcall(function()
-        ms.nextScan(scanOpt, rtRounded, needsValue and tostring(value) or nil, nil, false, false, false, false, false)
+        ms.nextScan(
+            scanOpt, rtRounded,
+            needsValue and input1 or nil,
+            needsValue2 and input2 or nil,
+            isHex, false, isUnicode, caseSensitive, false
+        )
         ms.waitTillDone()
     end)
     if not okScan then
         return { success = false, error = "next_scan failed: " .. tostring(scanErr) }
-    end
-
-    if serverState.scan_foundlist then
-        pcall(function() serverState.scan_foundlist.destroy() end)
-        serverState.scan_foundlist = nil
     end
 
     local fl = nil
@@ -1919,8 +2838,7 @@ local function cmd_next_scan(params)
     end
 
     serverState.scan_foundlist = fl
-
-    return { success = true, count = count }
+    return { success = true, count = count, results_found = count, count_authoritative = true, foundlist_initialized = true }
 end
 
 local function cmd_write_integer(params)
@@ -2433,6 +3351,7 @@ local function cmd_find_call_references(params)
     -- expired while the scan sat blocked on cross-process reads - the opposite of
     -- what a time budget is for, and inconsistent with every other scan here.
     local startedAt = nil
+    local lastYield = nil
     local cursorParams = params
 
     for _ = 1, maxWindows do
@@ -2445,7 +3364,10 @@ local function cmd_find_call_references(params)
             break
         end
 
-        if startedAt == nil then startedAt = getTickCount() end
+        if startedAt == nil then
+            startedAt = getTickCount()
+            lastYield = startedAt
+        end
 
         if firstStart == nil then firstStart = window.start end
         explicit = window.explicit
@@ -2508,7 +3430,7 @@ local function cmd_find_call_references(params)
                 break
             end
             scanned = scanned + (thisSize - 4)
-            if processMessages then pcall(processMessages) end
+            lastYield = maybePumpUi(lastYield, 25)
         end
 
         if resumeAddr ~= nil then
@@ -3318,6 +4240,1357 @@ local function cmd_clear_all_breakpoints(params)
 end
 
 -- ============================================================================
+-- HIGH-THROUGHPUT ANTI-FREEZE OBJECT SCANNER (Millions of Objects / Full Heap)
+-- ============================================================================
+-- Supports 5 modes under strict time_budget_ms + throttled processMessages():
+--   1. "table"         : flat/strided pointer array or inline struct array (bulk 256 KB reads)
+--   2. "chunked_table" : 2-level chunked array (e.g. Unreal FUObjectArray / GObjects)
+--   3. "foundlist"     : filter millions of native MemScan / FoundList hits
+--   4. "memory"        : full-heap aligned vtable / RTTI / field scan across +W regions
+--   5. "addresses"     : batch filter & field extraction over an explicit address list
+
+local MAX_RTTI_CACHE = 32768
+
+local function getSortedModuleRanges(forceRefresh)
+    local pid = getOpenedProcessID() or 0
+    local now = getTickCount()
+    if (not forceRefresh) and moduleRangesCache.pid == pid
+       and tickDiffMs(now, moduleRangesCache.at) < MODULE_CACHE_TTL_MS then
+        return moduleRangesCache
+    end
+
+    local ok, mods = pcall(enumModules, pid)
+    if (not ok) or (not mods) or (#mods == 0) then
+        ok, mods = pcall(enumModules)
+    end
+
+    local list = {}
+    local minBase = math.huge
+    local maxEnd = -math.huge
+    if ok and type(mods) == "table" then
+        for i = 1, #mods do
+            local m = mods[i]
+            if m and type(m.Address) == "number" then
+                local mSize = tonumber(m.Size)
+                if (not mSize or mSize <= 0) and type(getModuleSize) == "function"
+                   and type(m.Name) == "string" and m.Name ~= "" then
+                    local okSz, sz = pcall(getModuleSize, m.Name)
+                    if okSz and type(sz) == "number" and sz > 0 then
+                        mSize = sz
+                    end
+                end
+                if mSize and mSize > 0 then
+                    local b = m.Address
+                    local e = b + mSize
+                    list[#list + 1] = { base = b, endAddr = e, name = m.Name or "" }
+                    if b < minBase then minBase = b end
+                    if e > maxEnd then maxEnd = e end
+                end
+            end
+        end
+        table.sort(list, function(a, b) return a.base < b.base end)
+    end
+
+    moduleRangesCache.pid = pid
+    moduleRangesCache.at = getTickCount()
+    moduleRangesCache.list = list
+    moduleRangesCache.minBase = minBase
+    moduleRangesCache.maxEnd = maxEnd
+    return moduleRangesCache
+end
+
+local function isAddressInModuleRanges(ranges, addr)
+    local list = ranges.list
+    local n = #list
+    if n == 0 or type(addr) ~= "number" then return false end
+    if addr < ranges.minBase or addr >= ranges.maxEnd then return false end
+    local lo, hi = 1, n
+    while lo <= hi do
+        local mid = math.floor((lo + hi) / 2)
+        local m = list[mid]
+        if addr < m.base then
+            hi = mid - 1
+        elseif addr >= m.endAddr then
+            lo = mid + 1
+        else
+            return true
+        end
+    end
+    return false
+end
+
+local function isPlausibleUserPointer(ptr, is64)
+    if type(ptr) ~= "number" then return false end
+    if is64 then
+        return ptr >= 0x10000 and ptr <= 0x7FFFFFFFFFFF
+    end
+    return ptr >= 0x10000 and ptr <= 0xFFFF0000
+end
+
+local function decodePointerFromBuf(buf, idx, is64)
+    if is64 then
+        local b1, b2, b3, b4 = buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]
+        local b5, b6, b7, b8 = buf[idx + 4], buf[idx + 5], buf[idx + 6], buf[idx + 7]
+        if not b1 or not b8 then return nil end
+        return b1
+            | (b2 << 8)
+            | (b3 << 16)
+            | (b4 << 24)
+            | (b5 << 32)
+            | (b6 << 40)
+            | (b7 << 48)
+            | (b8 << 56)
+    else
+        local b1, b2, b3, b4 = buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]
+        if not b1 or not b4 then return nil end
+        return b1 + b2 * 0x100 + b3 * 0x10000 + b4 * 0x1000000
+    end
+end
+
+local function decodeScalarFromBuf(buf, idx, ftype, is64)
+    if ftype == "byte" then
+        return buf[idx]
+    elseif ftype == "int8" then
+        local v = buf[idx]
+        if not v then return nil end
+        return (v >= 0x80) and (v - 0x100) or v
+    elseif ftype == "word" then
+        local b1, b2 = buf[idx], buf[idx + 1]
+        if not b1 or not b2 then return nil end
+        return b1 + b2 * 0x100
+    elseif ftype == "int16" then
+        local b1, b2 = buf[idx], buf[idx + 1]
+        if not b1 or not b2 then return nil end
+        local v = b1 + b2 * 0x100
+        return (v >= 0x8000) and (v - 0x10000) or v
+    elseif ftype == "dword" then
+        local b1, b2, b3, b4 = buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]
+        if not b1 or not b4 then return nil end
+        return b1 + b2 * 0x100 + b3 * 0x10000 + b4 * 0x1000000
+    elseif ftype == "int32" then
+        local b1, b2, b3, b4 = buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]
+        if not b1 or not b4 then return nil end
+        local v = b1 + b2 * 0x100 + b3 * 0x10000 + b4 * 0x1000000
+        return (v >= 0x80000000) and (v - 0x100000000) or v
+    elseif ftype == "qword" or ftype == "int64" then
+        return decodePointerFromBuf(buf, idx, true)
+    elseif ftype == "pointer" then
+        return decodePointerFromBuf(buf, idx, is64)
+    elseif ftype == "float" then
+        local b1, b2, b3, b4 = buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]
+        if not b1 or not b4 then return nil end
+        if string.unpack then
+            return string.unpack("<f", string.char(b1, b2, b3, b4))
+        end
+        return nil
+    elseif ftype == "double" then
+        local b1, b2, b3, b4 = buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]
+        local b5, b6, b7, b8 = buf[idx + 4], buf[idx + 5], buf[idx + 6], buf[idx + 7]
+        if not b1 or not b8 then return nil end
+        if string.unpack then
+            return string.unpack("<d", string.char(b1, b2, b3, b4, b5, b6, b7, b8))
+        end
+        return nil
+    end
+    return nil
+end
+
+local function scalarFieldSize(ftype, is64)
+    if ftype == "byte" or ftype == "int8" then return 1
+    elseif ftype == "word" or ftype == "int16" then return 2
+    elseif ftype == "dword" or ftype == "int32" or ftype == "float" then return 4
+    elseif ftype == "qword" or ftype == "int64" or ftype == "double" then return 8
+    elseif ftype == "pointer" then return is64 and 8 or 4
+    end
+    return nil
+end
+
+local OBJECT_FILTER_OPS = {
+    eq = true, ne = true, lt = true, le = true, gt = true, ge = true,
+    between = true, ["in"] = true, mask_eq = true,
+    contains = true, prefix = true, valid_ptr = true,
+}
+
+local function parseObjectNumber(v)
+    if type(v) == "number" then return v end
+    if type(v) ~= "string" then return nil end
+    local hex = v:match("^%s*0[xX](%x+)%s*$")
+    if hex then return tonumber(hex, 16) end
+    local n = tonumber(v)
+    if n then return n end
+    return parseAddressValue(v)
+end
+
+local function compileObjectSpec(params, is64)
+    local ptrSize = is64 and 8 or 4
+    local vtableOffset = parseIntegerValue(params.vtable_offset)
+    if params.vtable_offset ~= nil and vtableOffset == nil then
+        return nil, "Invalid vtable_offset"
+    end
+    vtableOffset = vtableOffset or 0
+
+    local vtableSet = nil
+    if params.vtable_values ~= nil then
+        if type(params.vtable_values) ~= "table" then
+            return nil, "vtable_values must be an array"
+        end
+        vtableSet = {}
+        local count = 0
+        for i, raw in ipairs(params.vtable_values) do
+            local addr = parseAddressValue(raw)
+            if not addr then
+                return nil, "Invalid vtable_values[" .. i .. "]: " .. tostring(raw)
+            end
+            vtableSet[addr] = true
+            count = count + 1
+        end
+        if count == 0 then vtableSet = nil end
+    end
+
+    local rttiContains = (type(params.rtti_contains) == "string" and params.rtti_contains ~= "")
+        and params.rtti_contains:lower() or nil
+    local rttiExact = (type(params.rtti_exact) == "string" and params.rtti_exact ~= "")
+        and params.rtti_exact or nil
+    local includeRtti = params.include_rtti == true or rttiContains ~= nil or rttiExact ~= nil
+    local needsVtable = (vtableSet ~= nil) or includeRtti
+
+    local scalarFilters = {}
+    local stringFilters = {}
+    local filterMinOff, filterMaxEnd = nil, nil
+
+    local function noteFilterRange(off, sz)
+        if filterMinOff == nil or off < filterMinOff then filterMinOff = off end
+        local e = off + sz
+        if filterMaxEnd == nil or e > filterMaxEnd then filterMaxEnd = e end
+    end
+
+    if needsVtable then
+        noteFilterRange(vtableOffset, ptrSize)
+    end
+
+    if params.filters ~= nil then
+        if type(params.filters) ~= "table" then
+            return nil, "filters must be an array"
+        end
+        if #params.filters > 32 then
+            return nil, "filters exceeds maximum of 32"
+        end
+        for idx, raw in ipairs(params.filters) do
+            if type(raw) ~= "table" then
+                return nil, "filters[" .. idx .. "] must be an object"
+            end
+            local off = parseIntegerValue(raw.offset)
+            if off == nil then
+                return nil, "filters[" .. idx .. "] requires integer offset"
+            end
+            local ftype = tostring(raw.type or "dword"):lower()
+            local op = tostring(raw.op or raw.operator or "eq"):lower()
+            if not OBJECT_FILTER_OPS[op] then
+                return nil, "filters[" .. idx .. "] unsupported op: " .. op
+            end
+            if ftype == "string" or ftype == "wstring" then
+                if op ~= "eq" and op ~= "ne" and op ~= "contains" and op ~= "prefix" then
+                    return nil, "filters[" .. idx .. "] string type only supports eq/ne/contains/prefix"
+                end
+                if raw.value == nil then
+                    return nil, "filters[" .. idx .. "] requires value"
+                end
+                local caseSens = raw.case_sensitive == true
+                local targetStr = tostring(raw.value)
+                stringFilters[#stringFilters + 1] = {
+                    offset = off,
+                    wide = (ftype == "wstring"),
+                    op = op,
+                    value = caseSens and targetStr or targetStr:lower(),
+                    case_sensitive = caseSens,
+                    max_length = math.min(math.max(math.floor(tonumber(raw.max_length) or 128), 1), 4096),
+                }
+            else
+                local sz = scalarFieldSize(ftype, is64)
+                if not sz then
+                    return nil, "filters[" .. idx .. "] unsupported type: " .. ftype
+                end
+                local f = { offset = off, type = ftype, size = sz, op = op }
+                if op == "valid_ptr" then
+                    -- no value needed
+                elseif op == "in" then
+                    if type(raw.values) ~= "table" or #raw.values == 0 then
+                        return nil, "filters[" .. idx .. "] op 'in' requires non-empty values array"
+                    end
+                    f.valueSet = {}
+                    for vi, rv in ipairs(raw.values) do
+                        local n = parseObjectNumber(rv)
+                        if n == nil then
+                            return nil, "filters[" .. idx .. "] invalid values[" .. vi .. "]"
+                        end
+                        f.valueSet[n] = true
+                    end
+                elseif op == "between" then
+                    f.value = parseObjectNumber(raw.value ~= nil and raw.value or raw.min)
+                    f.value2 = parseObjectNumber(raw.value2 ~= nil and raw.value2 or raw.max)
+                    if f.value == nil or f.value2 == nil then
+                        return nil, "filters[" .. idx .. "] op 'between' requires value/value2 (or min/max)"
+                    end
+                elseif op == "mask_eq" then
+                    if ftype == "float" or ftype == "double" then
+                        return nil, "filters[" .. idx .. "] op 'mask_eq' is only supported on integer/pointer types"
+                    end
+                    f.value = parseIntegerValue(raw.value)
+                    f.mask = parseIntegerValue(raw.mask)
+                    if f.value == nil or f.mask == nil then
+                        return nil, "filters[" .. idx .. "] op 'mask_eq' requires integer value and mask"
+                    end
+                else
+                    f.value = parseObjectNumber(raw.value)
+                    if f.value == nil then
+                        return nil, "filters[" .. idx .. "] requires numeric value"
+                    end
+                end
+                scalarFilters[#scalarFilters + 1] = f
+                noteFilterRange(off, sz)
+            end
+        end
+    end
+
+    local extractors = {}
+    local extractMinOff, extractMaxEnd = nil, nil
+    if params.extract ~= nil then
+        if type(params.extract) ~= "table" then
+            return nil, "extract must be an array"
+        end
+        if #params.extract > 32 then
+            return nil, "extract exceeds maximum of 32"
+        end
+        for idx, raw in ipairs(params.extract) do
+            if type(raw) ~= "table" then
+                return nil, "extract[" .. idx .. "] must be an object"
+            end
+            local off = parseIntegerValue(raw.offset)
+            if off == nil then
+                return nil, "extract[" .. idx .. "] requires integer offset"
+            end
+            local ftype = tostring(raw.type or "dword"):lower()
+            local name = tostring(raw.name or string.format("off_0x%X", off))
+            if ftype == "string" or ftype == "wstring" then
+                extractors[#extractors + 1] = {
+                    name = name,
+                    offset = off,
+                    type = ftype,
+                    wide = (ftype == "wstring"),
+                    max_length = math.min(math.max(math.floor(tonumber(raw.max_length) or 128), 1), 4096),
+                }
+            else
+                local sz = scalarFieldSize(ftype, is64)
+                if not sz then
+                    return nil, "extract[" .. idx .. "] unsupported type: " .. ftype
+                end
+                extractors[#extractors + 1] = {
+                    name = name,
+                    offset = off,
+                    type = ftype,
+                    size = sz,
+                }
+                if extractMinOff == nil or off < extractMinOff then extractMinOff = off end
+                local e = off + sz
+                if extractMaxEnd == nil or e > extractMaxEnd then extractMaxEnd = e end
+            end
+        end
+    end
+
+    local filterBulkSpan = (filterMinOff ~= nil and (filterMaxEnd - filterMinOff) <= 4096)
+        and (filterMaxEnd - filterMinOff) or nil
+    local extractBulkSpan = (extractMinOff ~= nil and (extractMaxEnd - extractMinOff) <= 4096)
+        and (extractMaxEnd - extractMinOff) or nil
+
+    return {
+        ptrSize = ptrSize,
+        vtableOffset = vtableOffset,
+        vtableSet = vtableSet,
+        rttiContains = rttiContains,
+        rttiExact = rttiExact,
+        includeRtti = includeRtti,
+        needsVtable = needsVtable,
+        scalarFilters = scalarFilters,
+        stringFilters = stringFilters,
+        filterMinOff = filterMinOff,
+        filterMaxEnd = filterMaxEnd,
+        filterBulkSpan = filterBulkSpan,
+        extractors = extractors,
+        extractMinOff = extractMinOff,
+        extractMaxEnd = extractMaxEnd,
+        extractBulkSpan = extractBulkSpan,
+        hasConstraint = (vtableSet ~= nil) or (rttiContains ~= nil) or (rttiExact ~= nil)
+            or (#scalarFilters > 0) or (#stringFilters > 0),
+    }
+end
+
+local function compareScalarFilter(actual, f, is64)
+    if actual == nil then return false end
+    -- Reject IEEE 754 NaN on all comparisons (otherwise `NaN ~= x` is true).
+    if actual ~= actual then return false end
+    local op = f.op
+    if op == "eq" then return actual == f.value end
+    if op == "ne" then return actual ~= f.value end
+    if op == "lt" then return actual < f.value end
+    if op == "le" then return actual <= f.value end
+    if op == "gt" then return actual > f.value end
+    if op == "ge" then return actual >= f.value end
+    if op == "between" then return actual >= f.value and actual <= f.value2 end
+    if op == "in" then return f.valueSet[actual] == true end
+    if op == "mask_eq" then return (actual & f.mask) == (f.value & f.mask) end
+    if op == "valid_ptr" then return isPlausibleUserPointer(actual, is64) end
+    return false
+end
+
+local function readScalarDirect(addr, ftype, is64)
+    if ftype == "float" then
+        local ok, v = pcall(readFloat, addr)
+        return ok and v or nil
+    elseif ftype == "double" then
+        local ok, v = pcall(readDouble, addr)
+        return ok and v or nil
+    end
+    local sz = scalarFieldSize(ftype, is64)
+    if not sz then return nil end
+    local ok, bytes = pcall(readBytes, addr, sz, true)
+    if not ok or type(bytes) ~= "table" or #bytes < sz then return nil end
+    return decodeScalarFromBuf(bytes, 1, ftype, is64)
+end
+
+local function lookupRttiCached(objAddr, vtableAddr, pid, stats, modRanges)
+    local cache = serverState.rtti_cache
+    if cache.pid ~= pid then
+        cache.pid = pid
+        cache.map = {}
+        cache.count = 0
+    end
+
+    if vtableAddr ~= nil then
+        local cached = cache.map[vtableAddr]
+        if cached ~= nil then
+            stats.rtti_cache_hits = stats.rtti_cache_hits + 1
+            return cached ~= false and cached or nil
+        end
+        if modRanges and #modRanges.list > 0 and not isAddressInModuleRanges(modRanges, vtableAddr) then
+            return nil
+        end
+    end
+
+    stats.rtti_cache_misses = stats.rtti_cache_misses + 1
+    local ok, name = pcall(getRTTIClassName, objAddr)
+    local resolved = (ok and type(name) == "string" and name ~= "") and name or false
+
+    if vtableAddr ~= nil then
+        if cache.count >= MAX_RTTI_CACHE then
+            cache.map = {}
+            cache.count = 0
+        end
+        cache.map[vtableAddr] = resolved
+        cache.count = cache.count + 1
+    end
+    return resolved ~= false and resolved or nil
+end
+
+local function readFilterField(objAddr, off, ftype, fsize, is64, filterBuf, filterBufBase, filterBufLen)
+    local targetAddr = objAddr + off
+    if filterBuf and targetAddr >= filterBufBase and (targetAddr + fsize) <= (filterBufBase + filterBufLen) then
+        return decodeScalarFromBuf(filterBuf, (targetAddr - filterBufBase) + 1, ftype, is64)
+    end
+    return readScalarDirect(targetAddr, ftype, is64)
+end
+
+local function evaluateObjectCandidate(objAddr, is64, pid, spec, stats, modRanges, inlineBuf, inlineBase, inlineLen)
+    local filterBuf = nil
+    local filterBufBase = nil
+    local filterBufLen = 0
+
+    if spec.filterBulkSpan then
+        local needStart = objAddr + spec.filterMinOff
+        local needEnd = objAddr + spec.filterMaxEnd
+        if inlineBuf and inlineBase and needStart >= inlineBase and needEnd <= (inlineBase + inlineLen) then
+            filterBuf = inlineBuf
+            filterBufBase = inlineBase
+            filterBufLen = inlineLen
+        else
+            local ok, bytes = pcall(readBytes, needStart, spec.filterBulkSpan, true)
+            if not ok or type(bytes) ~= "table" or #bytes < spec.filterBulkSpan then
+                return nil
+            end
+            filterBuf = bytes
+            filterBufBase = needStart
+            filterBufLen = #bytes
+        end
+    end
+
+    local vtableAddr = nil
+    if spec.needsVtable then
+        vtableAddr = readFilterField(objAddr, spec.vtableOffset, "pointer", spec.ptrSize, is64, filterBuf, filterBufBase, filterBufLen)
+        if not vtableAddr then return nil end
+        if spec.vtableSet and not spec.vtableSet[vtableAddr] then
+            return nil
+        end
+    end
+
+    -- Check cheap scalar filters before calling RTTI / readString
+    local scalarFilters = spec.scalarFilters
+    for i = 1, #scalarFilters do
+        local f = scalarFilters[i]
+        local actual = readFilterField(objAddr, f.offset, f.type, f.size, is64, filterBuf, filterBufBase, filterBufLen)
+        if not compareScalarFilter(actual, f, is64) then
+            return nil
+        end
+    end
+
+    local rttiName = nil
+    if spec.includeRtti then
+        rttiName = lookupRttiCached(objAddr + spec.vtableOffset, vtableAddr, pid, stats, modRanges)
+        if spec.rttiExact and rttiName ~= spec.rttiExact then
+            return nil
+        end
+        if spec.rttiContains then
+            if (not rttiName) or (not rttiName:lower():find(spec.rttiContains, 1, true)) then
+                return nil
+            end
+        end
+    end
+
+    local stringFilters = spec.stringFilters
+    for i = 1, #stringFilters do
+        local sf = stringFilters[i]
+        local okStr, rawStr = pcall(readString, objAddr + sf.offset, sf.max_length, sf.wide)
+        if not okStr or type(rawStr) ~= "string" then
+            return nil
+        end
+        local cmpStr = sf.case_sensitive and rawStr or rawStr:lower()
+        local op = sf.op
+        if op == "eq" then
+            if cmpStr ~= sf.value then return nil end
+        elseif op == "ne" then
+            if cmpStr == sf.value then return nil end
+        elseif op == "contains" then
+            if not cmpStr:find(sf.value, 1, true) then return nil end
+        elseif op == "prefix" then
+            if cmpStr:sub(1, #sf.value) ~= sf.value then return nil end
+        end
+    end
+
+    -- Candidate matched! Extract requested fields (Phase 2).
+    local match = { address = toHex(objAddr) }
+    if vtableAddr ~= nil then match.vtable = toHex(vtableAddr) end
+    if rttiName ~= nil then match.rtti = rttiName end
+
+    if #spec.extractors > 0 then
+        local extBuf, extBufBase, extBufLen = nil, nil, 0
+        if spec.extractBulkSpan then
+            local needStart = objAddr + spec.extractMinOff
+            local needEnd = objAddr + spec.extractMaxEnd
+            if filterBuf and needStart >= filterBufBase and needEnd <= (filterBufBase + filterBufLen) then
+                extBuf, extBufBase, extBufLen = filterBuf, filterBufBase, filterBufLen
+            elseif inlineBuf and inlineBase and needStart >= inlineBase and needEnd <= (inlineBase + inlineLen) then
+                extBuf, extBufBase, extBufLen = inlineBuf, inlineBase, inlineLen
+            else
+                local ok, bytes = pcall(readBytes, needStart, spec.extractBulkSpan, true)
+                if ok and type(bytes) == "table" then
+                    extBuf, extBufBase, extBufLen = bytes, needStart, #bytes
+                end
+            end
+        end
+
+        local fields = {}
+        for i = 1, #spec.extractors do
+            local ex = spec.extractors[i]
+            if ex.type == "string" or ex.type == "wstring" then
+                local okStr, rawStr = pcall(readString, objAddr + ex.offset, ex.max_length, ex.wide)
+                if okStr and type(rawStr) == "string" then
+                    fields[ex.name] = sanitizeForJson(rawStr)
+                end
+            else
+                local targetAddr = objAddr + ex.offset
+                local val = nil
+                if extBuf and targetAddr >= extBufBase and (targetAddr + ex.size) <= (extBufBase + extBufLen) then
+                    val = decodeScalarFromBuf(extBuf, (targetAddr - extBufBase) + 1, ex.type, is64)
+                else
+                    val = readScalarDirect(targetAddr, ex.type, is64)
+                end
+                if val ~= nil then
+                    if ex.type == "pointer" then
+                        fields[ex.name] = toHex(val)
+                    else
+                        fields[ex.name] = val
+                    end
+                end
+            end
+        end
+        match.fields = fields
+    end
+
+    return match
+end
+
+local function scanObjectsTable(params, ctx)
+    local is64, pid, ptrSize = ctx.is64, ctx.pid, ctx.ptrSize
+    local limit, timeBudgetMs, maxEntries = ctx.limit, ctx.timeBudgetMs, ctx.maxEntries
+    local spec, modRanges, stats = ctx.spec, ctx.modRanges, ctx.stats
+    local started = ctx.started
+    local lastYield = started
+
+    local tableAddr = parseAddressValue(params.table_address or params.address)
+    if not tableAddr then
+        return { success = false, error = "table mode requires valid table_address" }
+    end
+    local totalCount = math.floor(tonumber(params.count or params.total_count) or 0)
+    if totalCount < 1 or totalCount > 10000000 then
+        return { success = false, error = "count must be between 1 and 10000000" }
+    end
+    local stride = math.floor(tonumber(params.stride) or ptrSize)
+    if stride < 1 or stride > 65536 then
+        return { success = false, error = "stride must be between 1 and 65536" }
+    end
+    local ptrOffset = math.floor(tonumber(params.pointer_offset) or 0)
+    local deref = params.deref ~= false
+    if deref and (ptrOffset < 0 or ptrOffset + ptrSize > stride) then
+        return { success = false, error = "pointer_offset + pointer_size must fit within stride" }
+    end
+
+    local cursor = math.max(math.floor(tonumber(params.cursor) or 0), 0)
+    local endIdx = math.min(totalCount, cursor + maxEntries)
+    local sliceItems = math.max(1, math.floor(262144 / stride))
+    local pageItems = math.max(1, math.floor(4096 / stride))
+    local usePageFallback = false
+    local idx = cursor
+    local matches = {}
+    local scannedEntries = 0
+    local unreadableEntries = 0
+    local validPointers = 0
+    local truncated = false
+
+    while idx < endIdx and #matches < limit do
+        if tickDiffMs(getTickCount(), started) > timeBudgetMs then
+            truncated = true
+            break
+        end
+
+        local sliceStartIdx = idx
+        local targetItems = usePageFallback and pageItems or sliceItems
+        local batchCount = math.min(targetItems, endIdx - sliceStartIdx)
+        local sliceBase = tableAddr + sliceStartIdx * stride
+        local ok, sliceBuf = pcall(readBytes, sliceBase, batchCount * stride, true)
+
+        if ok and type(sliceBuf) == "table" and #sliceBuf >= stride then
+            local readableItems = math.min(batchCount, math.floor(#sliceBuf / stride))
+            local bufLen = #sliceBuf
+            for j = 0, readableItems - 1 do
+                if j > 0 and (j % 256) == 0 then
+                    if tickDiffMs(getTickCount(), started) > timeBudgetMs then
+                        truncated = true
+                        break
+                    end
+                    lastYield = maybePumpUi(lastYield, 25)
+                end
+                local itemIdx = sliceStartIdx + j
+                local objAddr
+                local inlineBuf, inlineBase, inlineLen = nil, nil, 0
+                local addrValid = false
+                if deref then
+                    objAddr = decodePointerFromBuf(sliceBuf, j * stride + ptrOffset + 1, is64)
+                    addrValid = isPlausibleUserPointer(objAddr, is64)
+                else
+                    objAddr = sliceBase + j * stride
+                    inlineBuf, inlineBase, inlineLen = sliceBuf, sliceBase, bufLen
+                    addrValid = (objAddr ~= nil and objAddr > 0)
+                end
+                scannedEntries = scannedEntries + 1
+                if addrValid then
+                    validPointers = validPointers + 1
+                    local match = evaluateObjectCandidate(
+                        objAddr, is64, pid, spec, stats, modRanges,
+                        inlineBuf, inlineBase, inlineLen
+                    )
+                    if match then
+                        match.index = itemIdx
+                        matches[#matches + 1] = match
+                        if #matches >= limit then
+                            idx = itemIdx + 1
+                            truncated = idx < totalCount
+                            break
+                        end
+                    end
+                end
+                idx = itemIdx + 1
+            end
+            if truncated or #matches >= limit then break end
+            if readableItems < batchCount then
+                -- Short bulk read (likely hit a guard/unmapped page): switch to page-sized
+                -- probing from the exact unread item instead of skipping the whole 256 KB slice.
+                usePageFallback = true
+            else
+                usePageFallback = false
+            end
+        elseif (not usePageFallback) and batchCount > pageItems then
+            -- Retry from the same index at 4 KB page granularity before skipping any entries.
+            usePageFallback = true
+        else
+            -- Skip only the unreadable page (or single straddling item) and probe the next page.
+            local nextPageAddr = (math.floor(sliceBase / 4096) + 1) * 4096
+            local skipItems = math.max(1, math.min(batchCount, math.ceil((nextPageAddr - sliceBase) / stride)))
+            unreadableEntries = unreadableEntries + skipItems
+            idx = sliceStartIdx + skipItems
+            usePageFallback = true
+        end
+        lastYield = maybePumpUi(lastYield, 25)
+    end
+
+    local done = (idx >= totalCount)
+    if not done and idx >= endIdx then truncated = true end
+    return {
+        success = true,
+        mode = "table",
+        count = #matches,
+        matches = matches,
+        scanned_entries = scannedEntries,
+        unreadable_entries = unreadableEntries,
+        valid_pointers = validPointers,
+        total_entries = totalCount,
+        next_cursor = idx,
+        done = done,
+        truncated = truncated,
+        rtti_cache_hits = stats.rtti_cache_hits,
+        rtti_cache_misses = stats.rtti_cache_misses,
+        elapsed_ms = tickDiffMs(getTickCount(), started),
+    }
+end
+
+local function scanObjectsChunkedTable(params, ctx)
+    local is64, pid, ptrSize = ctx.is64, ctx.pid, ctx.ptrSize
+    local limit, timeBudgetMs, maxEntries = ctx.limit, ctx.timeBudgetMs, ctx.maxEntries
+    local spec, modRanges, stats = ctx.spec, ctx.modRanges, ctx.stats
+    local started = ctx.started
+    local lastYield = started
+
+    local chunksAddr = parseAddressValue(params.chunks_address or params.table_address or params.address)
+    if not chunksAddr then
+        return { success = false, error = "chunked_table mode requires valid chunks_address" }
+    end
+    local totalCount = math.floor(tonumber(params.total_count or params.count) or 0)
+    if totalCount < 1 or totalCount > 10000000 then
+        return { success = false, error = "total_count must be between 1 and 10000000" }
+    end
+    local chunkElements = math.floor(tonumber(params.chunk_elements) or 65536)
+    if chunkElements < 1 or chunkElements > 1048576 then
+        return { success = false, error = "chunk_elements must be between 1 and 1048576" }
+    end
+    local stride = math.floor(tonumber(params.stride) or 24)
+    if stride < 1 or stride > 65536 then
+        return { success = false, error = "stride must be between 1 and 65536" }
+    end
+    local ptrOffset = math.floor(tonumber(params.pointer_offset) or 0)
+    local deref = params.deref ~= false
+    if deref and (ptrOffset < 0 or ptrOffset + ptrSize > stride) then
+        return { success = false, error = "pointer_offset + pointer_size must fit within stride" }
+    end
+
+    local cursor = math.max(math.floor(tonumber(params.cursor) or 0), 0)
+    local endIdx = math.min(totalCount, cursor + maxEntries)
+    local sliceItems = math.max(1, math.floor(262144 / stride))
+    local pageItems = math.max(1, math.floor(4096 / stride))
+    local usePageFallback = false
+    local idx = cursor
+    local cachedChunkIdx = -1
+    local cachedChunkBase = nil
+    local matches = {}
+    local scannedEntries = 0
+    local unreadableEntries = 0
+    local validPointers = 0
+    local truncated = false
+
+    while idx < endIdx and #matches < limit do
+        if tickDiffMs(getTickCount(), started) > timeBudgetMs then
+            truncated = true
+            break
+        end
+
+        local sliceStartIdx = idx
+        local chunkIdx = math.floor(sliceStartIdx / chunkElements)
+        local elemInChunk = sliceStartIdx - chunkIdx * chunkElements
+        if chunkIdx ~= cachedChunkIdx then
+            cachedChunkIdx = chunkIdx
+            usePageFallback = false
+            local okPtr, cBase = pcall(readPointer, chunksAddr + chunkIdx * ptrSize)
+            cachedChunkBase = (okPtr and isPlausibleUserPointer(cBase, is64)) and cBase or nil
+        end
+
+        local chunkRem = math.min(chunkElements - elemInChunk, endIdx - sliceStartIdx)
+        if not cachedChunkBase then
+            scannedEntries = scannedEntries + chunkRem
+            idx = sliceStartIdx + chunkRem
+        else
+            local targetItems = usePageFallback and pageItems or sliceItems
+            local batchCount = math.min(targetItems, chunkRem)
+            local sliceBase = cachedChunkBase + elemInChunk * stride
+            local ok, sliceBuf = pcall(readBytes, sliceBase, batchCount * stride, true)
+            if ok and type(sliceBuf) == "table" and #sliceBuf >= stride then
+                local readableItems = math.min(batchCount, math.floor(#sliceBuf / stride))
+                local bufLen = #sliceBuf
+                for j = 0, readableItems - 1 do
+                    if j > 0 and (j % 256) == 0 then
+                        if tickDiffMs(getTickCount(), started) > timeBudgetMs then
+                            truncated = true
+                            break
+                        end
+                        lastYield = maybePumpUi(lastYield, 25)
+                    end
+                    local itemIdx = sliceStartIdx + j
+                    local objAddr
+                    local inlineBuf, inlineBase, inlineLen = nil, nil, 0
+                    local addrValid = false
+                    if deref then
+                        objAddr = decodePointerFromBuf(sliceBuf, j * stride + ptrOffset + 1, is64)
+                        addrValid = isPlausibleUserPointer(objAddr, is64)
+                    else
+                        objAddr = sliceBase + j * stride
+                        inlineBuf, inlineBase, inlineLen = sliceBuf, sliceBase, bufLen
+                        addrValid = (objAddr ~= nil and objAddr > 0)
+                    end
+                    scannedEntries = scannedEntries + 1
+                    if addrValid then
+                        validPointers = validPointers + 1
+                        local match = evaluateObjectCandidate(
+                            objAddr, is64, pid, spec, stats, modRanges,
+                            inlineBuf, inlineBase, inlineLen
+                        )
+                        if match then
+                            match.index = itemIdx
+                            matches[#matches + 1] = match
+                            if #matches >= limit then
+                                idx = itemIdx + 1
+                                truncated = idx < totalCount
+                                break
+                            end
+                        end
+                    end
+                    idx = itemIdx + 1
+                end
+                if truncated or #matches >= limit then break end
+                if readableItems < batchCount then
+                    usePageFallback = true
+                else
+                    usePageFallback = false
+                end
+            elseif (not usePageFallback) and batchCount > pageItems then
+                usePageFallback = true
+            else
+                local nextPageAddr = (math.floor(sliceBase / 4096) + 1) * 4096
+                local skipItems = math.max(1, math.min(batchCount, math.ceil((nextPageAddr - sliceBase) / stride)))
+                unreadableEntries = unreadableEntries + skipItems
+                idx = sliceStartIdx + skipItems
+                usePageFallback = true
+            end
+        end
+        lastYield = maybePumpUi(lastYield, 25)
+    end
+
+    local done = (idx >= totalCount)
+    if not done and idx >= endIdx then truncated = true end
+    return {
+        success = true,
+        mode = "chunked_table",
+        count = #matches,
+        matches = matches,
+        scanned_entries = scannedEntries,
+        unreadable_entries = unreadableEntries,
+        valid_pointers = validPointers,
+        total_entries = totalCount,
+        next_cursor = idx,
+        done = done,
+        truncated = truncated,
+        rtti_cache_hits = stats.rtti_cache_hits,
+        rtti_cache_misses = stats.rtti_cache_misses,
+        elapsed_ms = tickDiffMs(getTickCount(), started),
+    }
+end
+
+local function scanObjectsFoundlist(params, ctx)
+    local ctxOk, ctxErr = ensureScanProcessContext()
+    if not ctxOk then
+        return { success = false, error = ctxErr }
+    end
+    if serverState.async_scan and not serverState.async_scan.done then
+        return { success = false, error = "Background MemScan is still running; wait for poll_mem_scan status='done' first." }
+    end
+    if not serverState.scan_foundlist then
+        return { success = false, error = "No FoundList available. Run scan_all, start_mem_scan, or poll_mem_scan(force_initialize=true) first." }
+    end
+
+    local is64, pid = ctx.is64, ctx.pid
+    local limit, timeBudgetMs, maxEntries = ctx.limit, ctx.timeBudgetMs, ctx.maxEntries
+    local spec, modRanges, stats = ctx.spec, ctx.modRanges, ctx.stats
+    local started = ctx.started
+    local lastYield = started
+
+    local fl = serverState.scan_foundlist
+    local totalCount = fl.getCount()
+    local baseOffset = parseIntegerValue(params.base_offset) or 0
+    local deref = params.deref == true
+    local cursor = math.max(math.floor(tonumber(params.cursor) or 0), 0)
+    local endIdx = math.min(totalCount, cursor + maxEntries)
+    local idx = cursor
+    local matches = {}
+    local scannedEntries = 0
+    local validPointers = 0
+    local truncated = false
+
+    while idx < endIdx and #matches < limit do
+        if idx > cursor and ((idx - cursor) % 128) == 0 then
+            if tickDiffMs(getTickCount(), started) > timeBudgetMs then
+                truncated = true
+                break
+            end
+            lastYield = maybePumpUi(lastYield, 25)
+        end
+        local rawAddrStr = fl.getAddress(idx)
+        local candAddr = rawAddrStr and tonumber(rawAddrStr:gsub("^0[xX]", ""), 16) or nil
+        scannedEntries = scannedEntries + 1
+        if candAddr then
+            local objAddr = candAddr + baseOffset
+            if deref then
+                local okPtr, p = pcall(readPointer, objAddr)
+                objAddr = okPtr and p or nil
+            end
+            if isPlausibleUserPointer(objAddr, is64) then
+                validPointers = validPointers + 1
+                local match = evaluateObjectCandidate(objAddr, is64, pid, spec, stats, modRanges)
+                if match then
+                    match.foundlist_index = idx
+                    matches[#matches + 1] = match
+                    if #matches >= limit then
+                        idx = idx + 1
+                        truncated = idx < totalCount
+                        break
+                    end
+                end
+            end
+        end
+        idx = idx + 1
+    end
+
+    local done = (idx >= totalCount)
+    if not done and idx >= endIdx then truncated = true end
+    return {
+        success = true,
+        mode = "foundlist",
+        count = #matches,
+        matches = matches,
+        scanned_entries = scannedEntries,
+        valid_pointers = validPointers,
+        total_entries = totalCount,
+        next_cursor = idx,
+        done = done,
+        truncated = truncated,
+        rtti_cache_hits = stats.rtti_cache_hits,
+        rtti_cache_misses = stats.rtti_cache_misses,
+        elapsed_ms = tickDiffMs(getTickCount(), started),
+    }
+end
+
+local function scanObjectsAddresses(params, ctx)
+    local rawList = params.addresses
+    if type(rawList) ~= "table" or #rawList == 0 then
+        return { success = false, error = "addresses mode requires non-empty addresses array" }
+    end
+    if #rawList > 10000 then
+        return { success = false, error = "addresses exceeds maximum of 10000" }
+    end
+
+    local is64, pid = ctx.is64, ctx.pid
+    local limit, timeBudgetMs, maxEntries = ctx.limit, ctx.timeBudgetMs, ctx.maxEntries
+    local spec, modRanges, stats = ctx.spec, ctx.modRanges, ctx.stats
+    local started = ctx.started
+    local lastYield = started
+
+    local totalCount = #rawList
+    local cursor = math.max(math.floor(tonumber(params.cursor) or 0), 0)
+    local endIdx = math.min(totalCount, cursor + maxEntries)
+    local idx = cursor
+    local matches = {}
+    local scannedEntries = 0
+    local validPointers = 0
+    local truncated = false
+
+    while idx < endIdx and #matches < limit do
+        if idx > cursor and ((idx - cursor) % 128) == 0 then
+            if tickDiffMs(getTickCount(), started) > timeBudgetMs then
+                truncated = true
+                break
+            end
+            lastYield = maybePumpUi(lastYield, 25)
+        end
+        local objAddr = parseAddressValue(rawList[idx + 1])
+        scannedEntries = scannedEntries + 1
+        if isPlausibleUserPointer(objAddr, is64) then
+            validPointers = validPointers + 1
+            local match = evaluateObjectCandidate(objAddr, is64, pid, spec, stats, modRanges)
+            if match then
+                match.index = idx
+                matches[#matches + 1] = match
+                if #matches >= limit then
+                    idx = idx + 1
+                    truncated = idx < totalCount
+                    break
+                end
+            end
+        end
+        idx = idx + 1
+    end
+
+    local done = (idx >= totalCount)
+    if not done and idx >= endIdx then truncated = true end
+    return {
+        success = true,
+        mode = "addresses",
+        count = #matches,
+        matches = matches,
+        scanned_entries = scannedEntries,
+        valid_pointers = validPointers,
+        total_entries = totalCount,
+        next_cursor = idx,
+        done = done,
+        truncated = truncated,
+        rtti_cache_hits = stats.rtti_cache_hits,
+        rtti_cache_misses = stats.rtti_cache_misses,
+        elapsed_ms = tickDiffMs(getTickCount(), started),
+    }
+end
+
+local function scanObjectsMemory(params, ctx)
+    local is64, pid, ptrSize = ctx.is64, ctx.pid, ctx.ptrSize
+    local limit, timeBudgetMs, maxEntries = ctx.limit, ctx.timeBudgetMs, ctx.maxEntries
+    local spec, modRanges, stats = ctx.spec, ctx.modRanges, ctx.stats
+    local started = ctx.started
+    local lastYield = started
+
+    if not spec.hasConstraint then
+        return {
+            success = false,
+            error = "memory mode requires at least one constraint (vtable_values, rtti_contains, rtti_exact, or filters)",
+        }
+    end
+
+    local alignment = ptrSize
+    if params.alignment ~= nil then
+        alignment = parseIntegerValue(params.alignment)
+        if alignment ~= 1 and alignment ~= 2 and alignment ~= 4 and alignment ~= 8 and alignment ~= 16 then
+            return { success = false, error = "alignment must be 1, 2, 4, 8, or 16" }
+        end
+    end
+
+    local maxWindows = math.min(math.max(math.floor(tonumber(params.max_windows) or 16), 1), 256)
+    local windowSize = math.min(math.max(math.floor(tonumber(params.window_size) or 1048576), 4096), 4194304)
+    local protection = tostring(params.protection or "+W")
+
+    local explicitStart = nil
+    if params.start_address ~= nil and params.start_address ~= "" then
+        explicitStart = parseAddressValue(params.start_address)
+        if not explicitStart then
+            return { success = false, error = "Invalid start_address: " .. tostring(params.start_address) }
+        end
+    end
+
+    local explicitCursor = nil
+    if params.cursor ~= nil and params.cursor ~= "" then
+        explicitCursor = parseAddressValue(params.cursor)
+        if not explicitCursor then
+            return { success = false, error = "Invalid cursor: " .. tostring(params.cursor) }
+        end
+    end
+
+    local explicitSize = tonumber(params.size)
+    local chunkSize = 0x20000
+    local tailNeed = math.min(math.max(spec.filterMaxEnd or ptrSize, ptrSize), 4096)
+    local firstScalar = spec.scalarFilters[1]
+    local canInlineScalar = (firstScalar ~= nil and firstScalar.offset >= 0)
+    local matches = {}
+    local scannedEntries = 0
+    local validPointers = 0
+    local scannedBytes = 0
+    local unreadableBytes = 0
+    local windowsScanned = 0
+    local nextAddr = explicitCursor or explicitStart or 0
+    local truncated = false
+    local done = false
+
+    local function scanMemorySpan(spanStart, spanSize)
+        local off = 0
+        local resume = nil
+        local spanEnd = spanStart + spanSize
+        local usePageChunk = false
+        while off < spanSize and #matches < limit do
+            if scannedEntries >= maxEntries then
+                truncated = true
+                resume = spanStart + off
+                break
+            end
+            if tickDiffMs(getTickCount(), started) > timeBudgetMs then
+                truncated = true
+                resume = spanStart + off
+                break
+            end
+            local chunkAddr = spanStart + off
+            local rem = spanSize - off
+            local stepCap = usePageChunk and math.min(4096, rem) or math.min(chunkSize, rem)
+            local ownedLen = stepCap
+            local readLen = math.min(stepCap + tailNeed, rem)
+            local ok, buf = pcall(readBytes, chunkAddr, readLen, true)
+            local bufLen = (ok and type(buf) == "table") and #buf or 0
+
+            if bufLen >= 1 then
+                local readableOwned = math.min(ownedLen, bufLen)
+                local maxOffInChunk = readableOwned - 1
+                local firstAligned = (alignment - (chunkAddr % alignment)) % alignment
+                for rel = firstAligned, maxOffInChunk, alignment do
+                    if scannedEntries >= maxEntries then
+                        truncated = true
+                        resume = chunkAddr + rel
+                        break
+                    end
+                    if rel > firstAligned and ((rel - firstAligned) % 4096) == 0 then
+                        if tickDiffMs(getTickCount(), started) > timeBudgetMs then
+                            truncated = true
+                            resume = chunkAddr + rel
+                            break
+                        end
+                        lastYield = maybePumpUi(lastYield, 25)
+                    end
+                    local candAddr = chunkAddr + rel
+                    scannedEntries = scannedEntries + 1
+
+                    -- Fast inline pre-filter before full candidate evaluation
+                    local skip = false
+                    if spec.needsVtable and spec.vtableOffset >= 0 and (rel + spec.vtableOffset + ptrSize) <= bufLen then
+                        local vt = decodePointerFromBuf(buf, rel + spec.vtableOffset + 1, is64)
+                        if not isPlausibleUserPointer(vt, is64) then
+                            skip = true
+                        elseif spec.vtableSet and not spec.vtableSet[vt] then
+                            skip = true
+                        elseif modRanges and #modRanges.list > 0 and not isAddressInModuleRanges(modRanges, vt) then
+                            skip = true
+                        end
+                    end
+                    if (not skip) and canInlineScalar and (rel + firstScalar.offset + firstScalar.size) <= bufLen then
+                        local val = decodeScalarFromBuf(buf, rel + firstScalar.offset + 1, firstScalar.type, is64)
+                        if not compareScalarFilter(val, firstScalar, is64) then
+                            skip = true
+                        end
+                    end
+
+                    if not skip then
+                        validPointers = validPointers + 1
+                        local match = evaluateObjectCandidate(
+                            candAddr, is64, pid, spec, stats, modRanges,
+                            buf, chunkAddr, bufLen
+                        )
+                        if match then
+                            matches[#matches + 1] = match
+                            if #matches >= limit then
+                                if (candAddr + alignment) < spanEnd then
+                                    resume = candAddr + alignment
+                                    truncated = true
+                                end
+                                break
+                            end
+                        end
+                    end
+                end
+                if resume ~= nil then
+                    scannedBytes = scannedBytes + math.max(0, resume - chunkAddr)
+                    return resume
+                end
+                scannedBytes = scannedBytes + readableOwned
+                off = off + readableOwned
+                if readableOwned < ownedLen then
+                    -- Hit an unreadable boundary inside the chunk: probe at 4 KB granularity next.
+                    usePageChunk = true
+                else
+                    usePageChunk = false
+                end
+            elseif (not usePageChunk) and ownedLen > 4096 then
+                -- Bulk 128 KB read failed: retry from the same offset at 4 KB page granularity
+                -- so readable pages later in the span are never skipped.
+                usePageChunk = true
+            else
+                local pageStep = math.min(rem, 4096 - (chunkAddr % 4096))
+                if pageStep <= 0 then pageStep = math.min(rem, 4096) end
+                unreadableBytes = unreadableBytes + pageStep
+                off = off + pageStep
+                usePageChunk = true
+            end
+            lastYield = maybePumpUi(lastYield, 25)
+        end
+        return resume
+    end
+
+    if explicitStart and explicitSize and explicitSize > 0 then
+        local boundedSize = math.min(math.floor(explicitSize), 16777216)
+        local boundEnd = explicitStart + boundedSize
+        local scanFrom = explicitCursor and math.max(explicitStart, explicitCursor) or explicitStart
+        if scanFrom >= boundEnd then
+            nextAddr = scanFrom
+            done = (explicitSize <= boundedSize)
+            if explicitSize > boundedSize then truncated = true end
+        else
+            windowsScanned = 1
+            local resume = scanMemorySpan(scanFrom, boundEnd - scanFrom)
+            nextAddr = resume or boundEnd
+            done = (resume == nil and explicitSize <= boundedSize)
+            if explicitSize > boundedSize then truncated = true end
+        end
+    else
+        local cacheMode = "readable"
+        if protection:find("%+W") and not protection:find("%-W") then
+            cacheMode = "writable"
+        elseif protection:find("%+X") and not protection:find("%-X") then
+            cacheMode = "executable"
+        end
+        local regions, regionErr = getSortedMemoryRegions(params.refresh == true, cacheMode)
+        if not regions then
+            return { success = false, error = regionErr or "enumMemoryRegions failed" }
+        end
+        -- Start time budget after initial region enumeration so slow VirtualQueryEx does not abort at 0 bytes.
+        started = getTickCount()
+        lastYield = started
+
+        local cursorAddr = explicitCursor or explicitStart or 0
+        local regIdx = findFirstRegionIndexForCursor(regions, cursorAddr)
+        local reachedEnd = false
+
+        local function pickNextWindow(fromIdx, fromAddr)
+            for i = fromIdx, #regions do
+                local r = regions[i]
+                local base = tonumber(r.BaseAddress or 0) or 0
+                local rSize = tonumber(r.RegionSize or 0) or 0
+                local rEnd = base + rSize
+                if rSize > 0 and rEnd > fromAddr and regionMatchesProtection(r, protection) then
+                    local s = math.max(base, fromAddr)
+                    local avail = rEnd - s
+                    if avail > 0 then
+                        local actual = math.min(windowSize, avail)
+                        return {
+                            start = s,
+                            size = actual,
+                            nextStart = s + actual,
+                            nextIdx = (s + actual >= rEnd) and (i + 1) or i,
+                        }
+                    end
+                end
+            end
+            return nil
+        end
+
+        for _ = 1, maxWindows do
+            local chosen = pickNextWindow(regIdx, cursorAddr)
+            if not chosen then
+                reachedEnd = true
+                break
+            end
+
+            if scannedEntries >= maxEntries or tickDiffMs(getTickCount(), started) >= timeBudgetMs then
+                truncated = true
+                nextAddr = chosen.start
+                break
+            end
+
+            local resume = scanMemorySpan(chosen.start, chosen.size)
+            windowsScanned = windowsScanned + 1
+            if resume ~= nil then
+                nextAddr = resume
+                truncated = true
+                break
+            end
+
+            nextAddr = chosen.nextStart
+            cursorAddr = chosen.nextStart
+            regIdx = chosen.nextIdx
+            if #matches >= limit or scannedEntries >= maxEntries then
+                if pickNextWindow(regIdx, cursorAddr) ~= nil then
+                    truncated = true
+                else
+                    reachedEnd = true
+                end
+                break
+            end
+        end
+
+        if (not reachedEnd) and (not truncated) then
+            if pickNextWindow(regIdx, cursorAddr) == nil then
+                reachedEnd = true
+            else
+                truncated = true
+            end
+        end
+        done = reachedEnd and (not truncated)
+    end
+
+    return {
+        success = true,
+        mode = "memory",
+        count = #matches,
+        matches = matches,
+        scanned_entries = scannedEntries,
+        scanned_bytes = scannedBytes,
+        unreadable_bytes = unreadableBytes,
+        windows_scanned = windowsScanned,
+        valid_pointers = validPointers,
+        next_cursor = toHex(nextAddr),
+        done = done,
+        truncated = truncated,
+        rtti_cache_hits = stats.rtti_cache_hits,
+        rtti_cache_misses = stats.rtti_cache_misses,
+        elapsed_ms = tickDiffMs(getTickCount(), started),
+    }
+end
+
+local function cmd_scan_objects(params)
+    local mode = tostring(params.mode or "table"):lower()
+    local is64 = false
+    pcall(function() is64 = targetIs64Bit() == true end)
+    local pid = getOpenedProcessID() or 0
+    local ptrSize = is64 and 8 or 4
+
+    local limit = math.min(math.max(math.floor(tonumber(params.limit) or 100), 1), 2000)
+    local timeBudgetMs = math.min(math.max(math.floor(tonumber(params.time_budget_ms) or 1500), 100), 10000)
+    local maxEntries = math.min(math.max(math.floor(tonumber(params.max_entries) or 500000), 1), 5000000)
+
+    local spec, specErr = compileObjectSpec(params, is64)
+    if not spec then
+        return { success = false, error = specErr }
+    end
+
+    local ctx = {
+        is64 = is64,
+        pid = pid,
+        ptrSize = ptrSize,
+        limit = limit,
+        timeBudgetMs = timeBudgetMs,
+        maxEntries = maxEntries,
+        spec = spec,
+        modRanges = spec.includeRtti and getSortedModuleRanges(params.refresh_modules == true) or nil,
+        stats = { rtti_cache_hits = 0, rtti_cache_misses = 0 },
+        started = getTickCount(),
+    }
+
+    if mode == "table" then return scanObjectsTable(params, ctx)
+    elseif mode == "chunked_table" then return scanObjectsChunkedTable(params, ctx)
+    elseif mode == "foundlist" then return scanObjectsFoundlist(params, ctx)
+    elseif mode == "addresses" then return scanObjectsAddresses(params, ctx)
+    elseif mode == "memory" then return scanObjectsMemory(params, ctx)
+    end
+
+    return {
+        success = false,
+        error = "Unknown scan_objects mode: " .. tostring(mode) .. " (expected table, chunked_table, foundlist, memory, or addresses)",
+    }
+end
+
+-- ============================================================================
 -- COMMAND HANDLERS - LUA EVALUATION
 -- ============================================================================
 
@@ -3325,20 +5598,99 @@ local function cmd_evaluate_lua(params)
     local code = params.code
     local serializeResult = params.serialize_result or false
     if not code then return { success = false, error = "No code provided" } end
-    
-    local fn, err = loadstring(code)
+
+    local loader = loadstring or load
+    local fn, err = loader(code)
     if not fn then return { success = false, error = "Compile error: " .. tostring(err) } end
-    
-    local ok, result = pcall(fn)
-    if not ok then return { success = false, error = "Runtime error: " .. tostring(result) } end
-    
+
+    local timeBudgetMs = params.time_budget_ms
+    if timeBudgetMs == nil then
+        timeBudgetMs = 30000
+    else
+        timeBudgetMs = math.min(math.max(math.floor(tonumber(timeBudgetMs) or 30000), 0), 300000)
+    end
+
+    local started = getTickCount()
+    local lastYield = started
+    local timedOut = false
+    local aborted = false
+    local yielded = false
+    local ok, result
+
+    if timeBudgetMs > 0
+       and type(coroutine) == "table" and type(coroutine.create) == "function"
+       and type(debug) == "table" and type(debug.sethook) == "function" then
+        -- Scope the watchdog hook to an isolated coroutine so count-1 unwinding
+        -- escapes nested user pcall() loops cleanly without ever touching or
+        -- interrupting CE's main Lua thread / bridge dispatcher.
+        local co = coroutine.create(fn)
+        local function abortHook()
+            error(aborted and "__MCP_LUA_ABORTED__: bridge shutdown requested"
+                or ("__MCP_LUA_TIMEOUT__: evaluate_lua exceeded time_budget_ms (" .. tostring(timeBudgetMs) .. " ms)"), 0)
+        end
+        debug.sethook(co, function()
+            local now = getTickCount()
+            if serverState.shutdownRequested then
+                aborted = true
+                debug.sethook(co, abortHook, "", 1)
+                error("__MCP_LUA_ABORTED__: bridge shutdown requested", 0)
+            end
+            if tickDiffMs(now, started) > timeBudgetMs then
+                timedOut = true
+                debug.sethook(co, abortHook, "", 1)
+                error("__MCP_LUA_TIMEOUT__: evaluate_lua exceeded time_budget_ms (" .. tostring(timeBudgetMs) .. " ms)", 0)
+            end
+            if tickDiffMs(now, lastYield) >= 50 then
+                lastYield = now
+                if processMessages then pcall(processMessages) end
+            end
+        end, "", 100000)
+
+        ok, result = coroutine.resume(co)
+        pcall(debug.sethook, co)
+        if ok and coroutine.status(co) == "suspended" then
+            yielded = true
+        end
+    else
+        ok, result = pcall(fn)
+    end
+
+    local elapsedMs = tickDiffMs(getTickCount(), started)
+    if timedOut then
+        return {
+            success = false,
+            timed_out = true,
+            elapsed_ms = elapsedMs,
+            time_budget_ms = timeBudgetMs,
+            error = "evaluate_lua exceeded time_budget_ms (" .. tostring(timeBudgetMs) .. " ms); split large loops into cursor batches or use scan_objects / start_mem_scan",
+        }
+    end
+    if aborted then
+        return {
+            success = false,
+            aborted = true,
+            elapsed_ms = elapsedMs,
+            error = "evaluate_lua aborted: bridge shutdown requested",
+        }
+    end
+    if yielded then
+        return {
+            success = false,
+            yielded = true,
+            elapsed_ms = elapsedMs,
+            error = "evaluate_lua code yielded via coroutine.yield(), which is not supported; return a value directly instead",
+        }
+    end
+    if not ok then return { success = false, error = "Runtime error: " .. tostring(result), elapsed_ms = elapsedMs } end
+
     local resultType = type(result)
     if serializeResult then
         return {
             success = true,
             result = result,
             result_type = resultType,
-            serialized = true
+            serialized = true,
+            elapsed_ms = elapsedMs,
         }
     end
 
@@ -3346,7 +5698,8 @@ local function cmd_evaluate_lua(params)
         success = true,
         result = result ~= nil and tostring(result) or nil,
         result_type = resultType,
-        serialized = false
+        serialized = false,
+        elapsed_ms = elapsedMs,
     }
 end
 
@@ -3535,6 +5888,13 @@ local function cmd_status(params)
         dbvm_watches = watches,
         auto_assemble_scripts = aaScripts,
         scan_results_available = serverState.scan_foundlist ~= nil,
+        async_scan = serverState.async_scan and {
+            job_id = serverState.async_scan.id,
+            status = serverState.async_scan.done and "done" or "running",
+            foundlist_initialized = serverState.async_scan.foundlist ~= nil,
+            elapsed_ms = tickDiffMs(serverState.async_scan.completed_at or getTickCount(), serverState.async_scan.started_at),
+        } or nil,
+        rtti_cache_entries = serverState.rtti_cache and serverState.rtti_cache.count or 0,
         max_scan_budget = MAX_SCAN_BUDGET,
         max_buffered_hits = MAX_BP_HITS,
         max_completed_breakpoints = MAX_BP_RESULTS
@@ -4424,10 +6784,14 @@ local commandHandlers = {
     read_string = cmd_read_string,
     read_pointer = cmd_read_pointer,
     
-    -- Pattern Scanning
+    -- Pattern Scanning & Large Object Scanning
     aob_scan = cmd_aob_scan,
     pattern_scan = cmd_aob_scan,  -- Alias
     scan_all = cmd_scan_all,
+    start_mem_scan = cmd_start_mem_scan,
+    poll_mem_scan = cmd_poll_mem_scan,
+    cancel_mem_scan = cmd_cancel_mem_scan,
+    scan_objects = cmd_scan_objects,
     next_scan = cmd_next_scan,
     write_integer = cmd_write_integer,
     write_memory = cmd_write_memory,
