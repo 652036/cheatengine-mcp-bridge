@@ -788,8 +788,17 @@ class HardeningAndValidationTests(unittest.TestCase):
             self.assertEqual(sp["time_budget_ms"], 100)
             self.assertEqual(sp["max_windows"], 256)
             self.assertEqual(sp["window_size"], 4096)
+            self.assertLess(sp["max_response_bytes"], server.MAX_RESPONSE_BYTES)
             self.assertNotIn("deref", sp)
             self.assertNotIn("stride", sp)
+            self.assertNotIn("protection", sp)
+
+            server.scan_objects(mode="memory", start_address="0x20000", size=4096, protection="+W")
+            self.assertEqual(send.call_args.args[1]["protection"], "+W")
+
+            with patch.object(server, "MAX_RESPONSE_BYTES", 1024 * 1024):
+                server.scan_objects(mode="addresses", addresses=["0x20000"])
+                self.assertEqual(send.call_args.args[1]["max_response_bytes"], 1024 * 1024 - 65536)
 
             with self.assertRaises(ValueError):
                 server.scan_objects(mode="table", pointer_offset=True)

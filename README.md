@@ -20,7 +20,7 @@ A hardened, high-throughput **Model Context Protocol (MCP)** server and Cheat En
 - **Hot-reloadable Lua dispatcher**: Re-executing `ce_mcp_bridge.lua` updates handlers in place without stopping an active pipe worker or deadlocking Cheat Engine.
 - **Safe bounded hardware breakpoints**: Refuses implicit debugger auto-start from synchronous pipe dispatch, verifies native install/remove state against CE's breakpoint list, defaults to `one_shot=True` + `max_triggers=256`, supports register/memory pre-capture conditions, and captures stack frames via single bulk reads while preserving `[RSP + i*ptrSize]` offsets.
 - **Large x64 process & multi-million-object scanning (`scan_objects`, async `MemScan`)**: Built for full-heap and multi-million-object workloads (e.g. Unreal `FUObjectArray`/`GObjects`, strided pointer/inline arrays, huge `FoundList` filtering, and full-heap vtable/RTTI/field scans) using bulk 128–256 KB reads, cached `vtable -> RTTI` resolution + module-range pre-filtering, throttled UI message pumping (~25 ms), strict `time_budget_ms` + `next_cursor` pagination, native multi-threaded async `MemScan` (`start_mem_scan`/`poll_mem_scan`/`cancel_mem_scan`) with `auto_init_limit` freeze guards, and a coroutine-isolated `evaluate_lua` watchdog that aborts runaway loops without freezing Cheat Engine.
-- **Standalone diagnostics & 341 offline checks**: Includes `check_pipe.py` (zero `mcp` dependency) plus offline Lua 5.3/5.4 (286 checks) and Python/isolated-pipe (55 tests, 41 subtests) regression suites.
+- **Standalone diagnostics & 358 offline checks**: Includes `check_pipe.py` (zero `mcp` dependency) plus offline Lua 5.3/5.4 (303 checks) and Python/isolated-pipe (55 tests, 41 subtests) regression suites.
 
 ---
 
@@ -170,7 +170,7 @@ See [AI_Context/MCP_Bridge_Command_Reference.md](AI_Context/MCP_Bridge_Command_R
 ### Multi-Million-Object & Full-Process Scanning (Anti-Freeze)
 - **`start_mem_scan` / `poll_mem_scan` / `cancel_mem_scan`**: Runs Cheat Engine's native multi-threaded scanner across gigabytes of memory without blocking CE's GUI thread. If a scan matches more than `auto_init_limit` (default `500,000`) addresses, eager `FoundList.initialize()` is skipped automatically to prevent UI freezes—narrow with `next_scan` or pass `force_initialize=True`. Cancelling an in-flight scan retires the `MemScan` asynchronously on `OnScanDone` rather than blocking synchronously.
 - **`scan_objects`**: High-throughput in-CE object scanner supporting 5 modes (`table`, `chunked_table` for Unreal `FUObjectArray`/`GObjects`, `foundlist` with `base_offset`, `memory` full-heap aligned scan, and `addresses`). Uses 128–256 KB bulk reads, cached `vtable -> RTTI` lookups, module-range vtable pre-filtering, throttled UI message pumping, and resumable `next_cursor` pagination under `time_budget_ms`.
-- **`evaluate_lua` / `evaluate_lua_file` watchdog**: Defaults to `time_budget_ms=30000` inside an isolated Lua coroutine (`debug.sethook`), pumping CE messages every 50 ms and aborting runaway or infinite loops cleanly without freezing Cheat Engine (pass `time_budget_ms=0` to disable).
+- **`evaluate_lua` / `evaluate_lua_file` watchdog**: Defaults to `time_budget_ms=30000` inside an isolated Lua coroutine (`debug.sethook`), pumping CE messages every 50 ms and aborting runaway or infinite Lua loops cleanly without freezing Cheat Engine (pass `time_budget_ms=0` to disable). Blocking native CE calls (such as `sleep()`) cannot be interrupted mid-call by Lua hooks; overruns are detected and reported as `timed_out=true, native_call_overrun=true` once the native call returns.
 
 ### Multi-Window Scanning & Region Cache
 - `aob_scan` (with optional `alignment=1|2|4|8|16`), `search_string`, `find_references`, and `find_call_references` scan 200,000-address windows and accept `max_windows` (up to `64`) bounded by `time_budget_ms`, returning `next_start_address` for seamless continuation (including exact resume cursors when hitting `limit`).
@@ -215,13 +215,15 @@ MCP_Server/
 ├── mcp_cheatengine.py          # FastMCP Python server (overlapped Win32 named-pipe client)
 ├── check_pipe.py               # Standalone pipe diagnostic CLI (pywin32 only)
 ├── requirements.txt            # Runtime Python dependencies
-├── test_offline.py             # Offline Lua 5.3/5.4 regression suite (286 checks via lupa)
+├── test_offline.py             # Offline Lua 5.3/5.4/5.5 regression suite (309 checks via lupa)
+├── test_properties.py          # Deterministic property-based fuzz suite (45 properties, 5,500 cases)
 ├── test_server_threading.py    # Offline FastMCP threading, validation & pipe tests (38 tests)
 ├── test_check_pipe.py          # Offline check_pipe.py & isolated named-pipe tests (17 tests)
 └── test_mcp.py                 # Live integration suite (requires CE + attached process)
 
 AI_Context/
 ├── MCP_Bridge_Command_Reference.md        # Bridge command reference
+├── Invariants_and_Proofs.md               # Formal invariant catalog, proofs & counterexample log
 ├── AI_Guide_MCP_Server_Implementation.md  # Implementation & architecture notes
 └── CE_LUA_Documentation.md                # Links to official Cheat Engine Lua docs
 ```
@@ -242,10 +244,10 @@ python -m unittest discover -s MCP_Server -p "test_check_pipe.py" -v
 Or with `pytest` (`pip install pytest`):
 
 ```bash
-python -m pytest MCP_Server/test_server_threading.py MCP_Server/test_check_pipe.py -v
+python -m pytest MCP_Server/test_server_threading.py MCP_Server/test_check_pipe.py MCP_Server/test_properties.py -v
 ```
 
-**Lua bridge offline regression suite** (embeds Lua 5.3/5.4 with stubbed CE APIs):
+**Lua bridge offline regression suite** (embeds Lua 5.3/5.4/5.5 with stubbed CE APIs):
 
 ```bash
 pip install lupa

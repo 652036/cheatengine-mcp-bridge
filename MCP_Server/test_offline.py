@@ -249,10 +249,12 @@ def build_runtime():
     src = src.replace("\nStartMCPBridge(false)", "\n-- autostart disabled for offline tests")
     src += "\n_G.__TEST = { executeCommand = executeCommand, idleWatchdogTick = idleWatchdogTick }\n"
 
-    chunk = rt.eval("load")(src, "bridge")
-    if chunk is None:
+    loaded = rt.eval("load")(src, "bridge")
+    if isinstance(loaded, tuple):
+        raise SystemExit("ce_mcp_bridge.lua failed to load: %s" % (loaded[1],))
+    if loaded is None:
         raise SystemExit("ce_mcp_bridge.lua failed to load")
-    chunk()
+    loaded()
     return rt.globals()["__TEST"]["executeCommand"], rt
 
 
@@ -2228,6 +2230,17 @@ def test_large_object_scan_and_async_memscan():
     check("OnGuiUpdate peak_results_found survives CE 7.5 post-scan reset to 0",
           r_peak.get("foundlist_initialized") is False and r_peak.get("results_found") == 2500000, r_peak)
 
+    # Mid-scan OnGuiUpdate <= auto_init_limit (20% progress) is ONLY a lower bound -> must still defer on CE 7.5!
+    call("cancel_mem_scan")
+    rt.globals()["__ce75_fl_inits"] = 0
+    call("start_mem_scan", {"value": "100", "type": "dword", "wait_ms": 0, "auto_init_limit": 500000})
+    rt.execute("_G.__ce75_ms.OnGuiUpdate(_G.__ce75_ms, 1000, 200, 120000); _G.__ce75_progress_found = 0; _G.__ce75_ms.OnScanDone()")
+    r_mid = call("poll_mem_scan")
+    check("mid-scan OnGuiUpdate <= auto_init_limit (20% done) does NOT trigger eager FoundList init on CE 7.5",
+          r_mid.get("foundlist_initialized") is False and r_mid.get("observed_min_results") == 120000 and
+          r_mid.get("count_authoritative") is False and rt.globals()["__ce75_fl_inits"] == 0,
+          (r_mid, rt.globals()["__ce75_fl_inits"]))
+
     # Reject mem_private/mem_image/mem_mapped when setSpecialScanOptionsOverride is absent or errors
     call("cancel_mem_scan")
     rt.globals()["__ce75_destroys"] = 0
@@ -2340,6 +2353,12 @@ def test_large_object_scan_and_async_memscan():
         w64(0x61000000, 0x140010000); w32(0x61000008, 888)
         w64(0x61002000, 0x140010000); w32(0x61002008, 888)
 
+        _G.enumMemoryRegions = function()
+            return {
+                { BaseAddress = 0x60000000, RegionSize = 0x1000, State = 0x1000, Protect = 0x04 },
+                { BaseAddress = 0x61000000, RegionSize = 0x3000, State = 0x1000, Protect = 0x04 },
+            }
+        end
         _G.readBytes = function(addr, size, asTable)
             local badStart, badEnd = 0x61001000, 0x61002000
             if addr >= badStart and addr < badEnd then return nil end
@@ -2355,7 +2374,7 @@ def test_large_object_scan_and_async_memscan():
     ''')
     r_b1 = call("scan_objects", {
         "mode": "memory", "start_address": "0x60000000", "size": 0x200, "alignment": 8,
-        "vtable_values": ["0x140010000"], "limit": 1,
+        "vtable_values": ["0x140010000"], "limit": 1, "refresh": True,
     })
     r_b2 = call("scan_objects", {
         "mode": "memory", "start_address": "0x60000000", "size": 0x200, "alignment": 8,
@@ -2390,6 +2409,573 @@ def test_large_object_scan_and_async_memscan():
           [m["address"] for m in r_gap_mem["matches"]] == ["0x61000000", "0x61002000"] and
           r_gap_mem.get("unreadable_bytes") == 4096,
           (r_gap_tbl, r_gap_mem))
+
+    # Strict all-or-nothing ReadProcessMemory (returns nil whenever ANY byte enters bad page)
+    # with non-page-aligned start 0x61000F00!
+    rt.execute('''
+        local amem2 = {}
+        local function w64(a, v) for i=0,7 do amem2[a+i] = (v >> (i*8)) & 0xFF end end
+        local function w32(a, v) for i=0,3 do amem2[a+i] = (v >> (i*8)) & 0xFF end end
+        w64(0x61000F00, 0x140010000); w32(0x61000F08, 999)
+        w64(0x61002000, 0x140010000); w32(0x61002008, 999)
+        _G.readBytes = function(addr, size, asTable)
+            local badStart, badEnd = 0x61001000, 0x61002000
+            if addr < badEnd and (addr + size) > badStart then
+                return nil -- strict all-or-nothing RPM failure!
+            end
+            local out = {}
+            for i = 0, size - 1 do out[i + 1] = amem2[addr + i] or 0 end
+            return out
+        end
+    ''')
+    r_strict_tbl = call("scan_objects", {
+        "mode": "table", "table_address": "0x61000F00", "count": 288, "stride": 16, "deref": False,
+        "filters": [{"offset": 8, "type": "dword", "op": "eq", "value": 999}],
+    })
+    r_strict_mem = call("scan_objects", {
+        "mode": "memory", "start_address": "0x61000F00", "size": 0x1200, "alignment": 8,
+        "vtable_values": ["0x140010000"],
+        "filters": [{"offset": 8, "type": "dword", "op": "eq", "value": 999}],
+    })
+    check("strict all-or-nothing ReadProcessMemory + non-page-aligned start recovers pages before and after gap",
+          [m["address"] for m in r_strict_tbl["matches"]] == ["0x61000F00", "0x61002000"] and
+          r_strict_tbl.get("unreadable_entries") == 256 and
+          [m["address"] for m in r_strict_mem["matches"]] == ["0x61000F00", "0x61002000"] and
+          r_strict_mem.get("unreadable_bytes") == 4096,
+          (r_strict_tbl, r_strict_mem))
+
+    section("[v11.7] Codex 2nd-pass regressions (SaveFirstScanThread, stopAddress, PID abort, bounds/RTTI/cap)")
+    # 1. SaveFirstScanThread deferral on cancel_mem_scan and next_scan (never block UI in WaitFor)
+    rt.execute('''
+        _G.__sfs_saving = true
+        _G.__sfs_destroys = 0
+        _G.__sfs_next_calls = 0
+        _G.__sfs_first_args = nil
+        _G.__sfs_ms = nil
+        _G.createMemScan = function()
+            local obj = {
+                OnScanDone = nil,
+                OnGuiUpdate = nil,
+                isSavingFirstScan = function() return _G.__sfs_saving end,
+                getProgress = function() return { TotalAddressesToScan = 100, CurrentlyScanned = 100, ResultsFound = 0 } end,
+                firstScan = function(...) _G.__sfs_first_args = { ... } end,
+                nextScan = function(...) _G.__sfs_next_calls = _G.__sfs_next_calls + 1 end,
+                waitTillDone = function() end,
+                destroy = function() _G.__sfs_destroys = _G.__sfs_destroys + 1 end,
+            }
+            _G.__sfs_ms = obj
+            return obj
+        end
+    ''')
+    # 2. Exclusive stopAddress passed to CE firstScan while API response keeps inclusive end_address
+    r_ex1 = call("start_mem_scan", {"value": "42", "type": "byte", "start_address": "0x1000", "size": 1, "wait_ms": 0})
+    first_ex1 = dict(rt.globals()["__sfs_first_args"])
+    rt.execute("_G.__sfs_ms.OnScanDone()")
+    r_next_save = call("next_scan", {"value": "43", "scan_type": "exact", "wait_ms": 0})
+    r_can_save = call("cancel_mem_scan")
+    check("start_mem_scan passes exclusive stopAddress (0x1001 for 1-byte scan at 0x1000)",
+          first_ex1[6] == 0x1000 and first_ex1[7] == 0x1001, first_ex1)
+    check("SaveFirstScanThread active defers both next_scan and ms.destroy off UI thread",
+          r_next_save.get("status") == "saving_first_scan" and r_next_save.get("saving_first_scan") is True and
+          rt.globals()["__sfs_next_calls"] == 0 and
+          r_can_save.get("draining") is True and rt.globals()["__sfs_destroys"] == 0,
+          (r_next_save, r_can_save, rt.globals()["__sfs_next_calls"], rt.globals()["__sfs_destroys"]))
+    rt.execute("_G.__sfs_saving = false")
+    r_drained = call("poll_mem_scan")
+    check("deferred SaveFirstScanThread handle destroys cleanly once saving completes",
+          r_drained.get("status") == "idle" and r_drained.get("pending_cancelled_scans") == 0 and
+          rt.globals()["__sfs_destroys"] == 1, (r_drained, rt.globals()["__sfs_destroys"]))
+
+    # 3. Bounded memory scan honors protection filter (+W skips read-only Protect=2, +R matches it)
+    # 4. Optional include_rtti=True does NOT drop explicit vtable_values outside enumerated modules
+    rt.execute('''
+        local roBuf = { 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00 } -- 0x30000
+        _G.enumMemoryRegions = function()
+            return { { BaseAddress = 0x20000, RegionSize = 0x1000, State = 0x1000, Protect = 0x02 } }
+        end
+        _G.enumModules = function()
+            return { { Name = "dummy.exe", Address = 0x100000, Size = 0x1000 } }
+        end
+        _G.getRTTIClassName = function() return nil end
+        _G.readBytes = function(addr, size, asTable)
+            local out = {}
+            for i = 1, size do out[i] = roBuf[addr - 0x20000 + i] or 0 end
+            return out
+        end
+    ''')
+    r_ro_w = call("scan_objects", {
+        "mode": "memory", "start_address": "0x20000", "size": 8, "protection": "+W",
+        "vtable_values": ["0x30000"], "refresh": True,
+    })
+    r_ro_r = call("scan_objects", {
+        "mode": "memory", "start_address": "0x20000", "size": 8, "protection": "+R",
+        "vtable_values": ["0x30000"], "include_rtti": True,
+    })
+    check("bounded memory scan honors protection (+W skips RO page, +R matches) and optional include_rtti preserves non-module vtable match",
+          r_ro_w.get("count") == 0 and r_ro_w.get("done") is True and
+          r_ro_r.get("count") == 1 and r_ro_r["matches"][0]["vtable"] == "0x00030000",
+          (r_ro_w, r_ro_r))
+
+    # 5. Transient RTTI lookup failure does NOT poison cache for remaining objects of same vtable
+    rt.execute('''
+        _G.enumModules = function()
+            return { { Name = "fixture.exe", Address = 0x30000, Size = 0x1000 } }
+        end
+        _G.readBytes = function(addr, size, asTable)
+            return { 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00 }
+        end
+        _G.getRTTIClassName = function(addr)
+            if addr == 0x20008 then return "KnownClass" end
+            return nil
+        end
+    ''')
+    r_rtti_retry = call("scan_objects", {
+        "mode": "addresses", "addresses": ["0x20000", "0x20008"],
+        "rtti_exact": "KnownClass", "refresh_modules": True,
+    })
+    check("transient single RTTI failure retries on next instance instead of poisoning vtable cache",
+          r_rtti_retry.get("count") == 1 and r_rtti_retry["matches"][0]["address"] == "0x00020008", r_rtti_retry)
+
+    # 6. Strided table entry straddling an unreadable page still reads pointer slot / readable fields
+    rt.execute('''
+        local tmem = {}
+        -- Page 0x20000 readable, 0x21000 unreadable: inline entry at 0x20FFC (stride 8), byte 15 at offset 3 (0x20FFF)
+        tmem[0x20FFF] = 15
+        -- Page 0x30000 readable, 0x31000 unreadable: deref pointer entry at 0x30FF8 (stride 24), pointer 0x220000 at +0
+        local ptrVal = 0x220000
+        for i = 0, 7 do tmem[0x30FF8 + i] = (ptrVal >> (i * 8)) & 0xFF end
+        tmem[0x220000] = 77
+        _G.readBytes = function(addr, size, asTable)
+            if addr < 0x22000 and (addr + size) > 0x21000 then return nil end
+            if addr < 0x32000 and (addr + size) > 0x31000 then return nil end
+            local out = {}
+            for i = 0, size - 1 do out[i + 1] = tmem[addr + i] or 0 end
+            return out
+        end
+    ''')
+    r_strad_inl = call("scan_objects", {
+        "mode": "table", "table_address": "0x20FFC", "count": 1, "stride": 8, "deref": False,
+        "filters": [{"offset": 3, "type": "byte", "value": 15}],
+    })
+    r_strad_ptr = call("scan_objects", {
+        "mode": "table", "table_address": "0x30FF8", "count": 1, "stride": 24, "deref": True,
+        "filters": [{"offset": 0, "type": "byte", "value": 77}],
+    })
+    check("strided table recovers both inline and pointer entries when only trailing stride crosses bad page",
+          r_strad_inl.get("count") == 1 and r_strad_ptr.get("count") == 1 and
+          r_strad_ptr["matches"][0]["address"] == "0x00220000", (r_strad_inl, r_strad_ptr))
+
+    # 7. PID switch during UI message pump aborts in-flight scan instead of mixing two targets
+    rt.execute('''
+        local curPid = 4242
+        local fakeTick = 0
+        _G.getOpenedProcessID = function() return curPid end
+        _G.getTickCount = function() fakeTick = fakeTick + 30; return fakeTick end
+        _G.processMessages = function() curPid = 9999 end
+        _G.readBytes = function(addr, size, asTable) return { curPid & 0xFF } end
+    ''')
+    r_pid_mix = call("scan_objects", {
+        "mode": "addresses",
+        "addresses": [hex(0x20000 + i) for i in range(135)],
+        "extract": [{"name": "p", "offset": 0, "type": "byte"}],
+        "limit": 200,
+    })
+    rt.execute("_G.getOpenedProcessID = function() return 4242 end; _G.processMessages = function() end")
+    check("scan_objects aborts and discards page when target PID changes during processMessages()",
+          r_pid_mix.get("success") is False and r_pid_mix.get("process_changed") is True, r_pid_mix)
+
+    # 8. Response serialized size cap stops before frame limit and returns exact cursor for unincluded match
+    rt.execute('''
+        _G.CE_MCP_MAX_SCAN_RESPONSE_BYTES = 1024
+        _G.getTickCount = function() return 0 end
+        _G.readString = function() return string.rep("A", 300) end
+        _G.readBytes = function(addr, size, asTable) return { 1, 0, 0, 0 } end
+    ''')
+    r_cap1 = call("scan_objects", {
+        "mode": "addresses",
+        "addresses": ["0x20000", "0x20100", "0x20200"],
+        "extract": [{"name": "big", "offset": 0, "type": "string", "max_length": 400}],
+        "limit": 10,
+    })
+    r_cap2 = call("scan_objects", {
+        "mode": "addresses",
+        "addresses": ["0x20000", "0x20100", "0x20200"],
+        "cursor": r_cap1.get("next_cursor"),
+        "extract": [{"name": "big", "offset": 0, "type": "string", "max_length": 400}],
+        "limit": 10,
+    })
+    rt.globals()["CE_MCP_MAX_SCAN_RESPONSE_BYTES"] = None
+    check("scan_objects caps response byte size and resumes from exact first unincluded match",
+          r_cap1.get("success") is True and r_cap1.get("count") == 1 and
+          r_cap1.get("response_size_capped") is True and r_cap1.get("next_cursor") == 1 and
+          r_cap2.get("count") == 1 and r_cap2["matches"][0]["index"] == 1,
+          (r_cap1, r_cap2))
+
+    # 9. evaluate_lua reports budget overrun after a blocking native CE call returns
+    rt.execute('''
+        local nt = 0
+        _G.getTickCount = function() return nt end
+        _G.sleep = function(ms) nt = nt + ms end
+    ''')
+    r_nat_over = call("evaluate_lua", {"code": "sleep(200); return 1", "time_budget_ms": 100})
+    check("evaluate_lua reports timed_out + native_call_overrun when blocking native call exceeds budget",
+          r_nat_over.get("success") is False and r_nat_over.get("timed_out") is True and
+          r_nat_over.get("native_call_overrun") is True and r_nat_over.get("elapsed_ms") == 200, r_nat_over)
+
+    section("[v11.7] Codex 3rd-pass regressions (save-stall recovery, 32-bit ceiling, shared wait, exact JSON cap)")
+    # 1. Failed .FIRST snapshot save recovers after CE_MCP_SAVE_STALL_TIMEOUT_MS instead of wedging forever
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmpdir:
+        with open(os.path.join(tmpdir, "ADDRESSES.TMP"), "wb") as f:
+            f.write(b"12345678")
+        with open(os.path.join(tmpdir, "MEMORY.TMP"), "wb") as f:
+            f.write(b"12345678")
+        rt.globals()["__tmp_scan_dir"] = tmpdir
+        rt.execute('''
+            _G.__stall_tick = 1000
+            _G.__stall_destroys = 0
+            _G.__stall_ms = nil
+            _G.CE_MCP_SAVE_STALL_TIMEOUT_MS = 500
+            _G.getTickCount = function() return _G.__stall_tick end
+            _G.createMemScan = function()
+                local obj = {
+                    ScanresultFolder = _G.__tmp_scan_dir,
+                    OnScanDone = nil,
+                    OnGuiUpdate = nil,
+                    getProgress = function() return { TotalAddressesToScan = 100, CurrentlyScanned = 100, ResultsFound = 0 } end,
+                    firstScan = function(...) end,
+                    nextScan = function(...) end,
+                    waitTillDone = function() end,
+                    destroy = function() _G.__stall_destroys = _G.__stall_destroys + 1 end,
+                }
+                _G.__stall_ms = obj
+                return obj
+            end
+        ''')
+        call("start_mem_scan", {"value": "1", "type": "dword", "wait_ms": 0})
+        rt.execute("_G.__stall_ms.OnScanDone()")
+        r_st_can = call("cancel_mem_scan")
+        rt.execute("_G.__stall_tick = 1600")
+        r_st_poll = call("poll_mem_scan")
+        r_st_new = call("start_mem_scan", {"value": "2", "type": "dword", "wait_ms": 0})
+        rt.execute("_G.__stall_ms.OnScanDone(); _G.__stall_tick = 2200")
+        call("cancel_mem_scan")
+        rt.globals()["CE_MCP_SAVE_STALL_TIMEOUT_MS"] = None
+        check("failed .FIRST save recovers after stall timeout so cancel and next start_mem_scan are not wedged",
+              r_st_can.get("draining") is True and r_st_poll.get("pending_cancelled_scans") == 0 and
+              rt.globals()["__stall_destroys"] >= 1 and r_st_new.get("success") is True,
+              (r_st_can, r_st_poll, r_st_new, rt.globals()["__stall_destroys"]))
+
+    # 2. 32-bit CE default full-range scan caps stopAddress at 0xFFFFFFFF (never wraps to 0x100000000 -> 0)
+    rt.execute('''
+        _G.__ce32_first_args = nil
+        _G.targetIs64Bit = function() return false end
+        _G.cheatEngineIs64Bit = function() return false end
+        _G.createMemScan = function()
+            local obj = {
+                OnScanDone = nil,
+                getProgress = function() return { TotalAddressesToScan = 10, CurrentlyScanned = 10, ResultsFound = 0 } end,
+                firstScan = function(...) _G.__ce32_first_args = { ... } end,
+                waitTillDone = function() end,
+                destroy = function() end,
+            }
+            _G.__ce32_ms = obj
+            return obj
+        end
+    ''')
+    call("start_mem_scan", {"value": "10", "type": "dword", "wait_ms": 0})
+    ce32_args = dict(rt.globals()["__ce32_first_args"])
+    rt.execute("_G.__ce32_ms.OnScanDone(); _G.targetIs64Bit = function() return true end; _G.cheatEngineIs64Bit = function() return true end")
+    call("cancel_mem_scan")
+    check("32-bit CE full-range scan passes 0xFFFFFFFF (never overflows to 0x100000000)",
+          ce32_args[7] == 0xFFFFFFFF, ce32_args)
+
+    # 3. Deferred next_scan preserves initialized FoundList, rechecks PID after pumping, and shares one wait_ms budget
+    rt.execute('''
+        _G.__p3_saving = true
+        _G.__p3_fl_destroyed = 0
+        _G.__p3_next_calls = 0
+        _G.__p3_tick = 0
+        _G.__p3_pid = 4242
+        _G.__p3_switch_pid = false
+        _G.getTickCount = function() return _G.__p3_tick end
+        _G.getOpenedProcessID = function() return _G.__p3_pid end
+        _G.processMessages = function()
+            if _G.__p3_switch_pid then _G.__p3_pid = 7777 end
+        end
+        _G.sleep = function(ms)
+            _G.__p3_tick = _G.__p3_tick + ms
+            if _G.__p3_save_done_at and _G.__p3_tick >= _G.__p3_save_done_at then
+                _G.__p3_saving = false
+            end
+        end
+        _G.createMemScan = function()
+            local obj = {
+                OnScanDone = nil,
+                isSavingFirstScan = function() return _G.__p3_saving end,
+                getProgress = function() return { TotalAddressesToScan = 10, CurrentlyScanned = 10, ResultsFound = 0 } end,
+                firstScan = function(...) end,
+                nextScan = function(...) _G.__p3_next_calls = _G.__p3_next_calls + 1 end,
+                waitTillDone = function() end,
+                destroy = function() end,
+            }
+            _G.__p3_ms = obj
+            return obj
+        end
+        _G.createFoundList = function(ms)
+            return {
+                initialize = function() end,
+                getCount = function() return 5 end,
+                getAddress = function(i) return "20000" end,
+                getValue = function(i) return "1" end,
+                destroy = function() _G.__p3_fl_destroyed = _G.__p3_fl_destroyed + 1 end,
+            }
+        end
+    ''')
+    call("start_mem_scan", {"value": "1", "type": "dword", "wait_ms": 0})
+    rt.execute("_G.__p3_ms.OnScanDone()")
+    call("poll_mem_scan", {"force_initialize": True})
+    r_def_next = call("next_scan", {"value": "2", "scan_type": "exact", "wait_ms": 0})
+    r_after_def = call("poll_mem_scan")
+    check("deferred next_scan preserves initialized FoundList for subsequent poll_mem_scan",
+          r_def_next.get("status") == "saving_first_scan" and rt.globals()["__p3_fl_destroyed"] == 0 and
+          r_after_def.get("foundlist_initialized") is True and r_after_def.get("count") == 5,
+          (r_def_next, r_after_def, rt.globals()["__p3_fl_destroyed"]))
+
+    # Shared wait_ms budget: save finishes at 850ms with wait_ms=900 -> total elapsed <= 920ms (not 1750ms!)
+    rt.execute("_G.__p3_tick = 0; _G.__p3_save_done_at = 850; _G.__p3_saving = true")
+    r_shared_wait = call("next_scan", {"value": "2", "scan_type": "exact", "wait_ms": 900})
+    check("next_scan shares one wait_ms budget across save wait and refinement wait",
+          r_shared_wait.get("status") == "running" and rt.globals()["__p3_tick"] <= 920,
+          (r_shared_wait, rt.globals()["__p3_tick"]))
+    rt.execute("_G.__p3_ms.OnScanDone()")
+    call("cancel_mem_scan")
+
+    # PID switch during save wait aborts next_scan cleanly without calling ms.nextScan
+    rt.execute("_G.__p3_tick = 0; _G.__p3_save_done_at = nil; _G.__p3_saving = true; _G.__p3_pid = 4242; _G.__p3_next_calls = 0")
+    call("start_mem_scan", {"value": "1", "type": "dword", "wait_ms": 0})
+    rt.execute("_G.__p3_ms.OnScanDone(); _G.__p3_switch_pid = true")
+    r_pid_save = call("next_scan", {"value": "2", "scan_type": "exact", "wait_ms": 50})
+    rt.execute("_G.__p3_switch_pid = false; _G.__p3_pid = 4242; _G.__p3_saving = false; _G.processMessages = function() end")
+    call("cancel_mem_scan")
+    check("next_scan rechecks target PID after save-wait processMessages() and refuses ms.nextScan",
+          r_pid_save.get("success") is False and r_pid_save.get("process_changed") is True and
+          rt.globals()["__p3_next_calls"] == 0, (r_pid_save, rt.globals()["__p3_next_calls"]))
+
+    # 4. Exact JSON serialized byte measurement accounts for params.max_response_bytes & 6x escaped control chars
+    rt.execute('''
+        _G.getTickCount = function() return 0 end
+        _G.readBytes = function(addr, size, asTable) return { 1, 0, 0, 0 } end
+    ''')
+    ctrl_key = "\x01" * 100  # 100 raw bytes -> 600 bytes as \u0001 in JSON!
+    r_esc_cap = call("scan_objects", {
+        "mode": "addresses",
+        "addresses": ["0x20000", "0x20100", "0x20200"],
+        "extract": [{"name": ctrl_key, "offset": 0, "type": "dword"}],
+        "max_response_bytes": 1200,
+        "limit": 10,
+    })
+    check("scan_objects honors params.max_response_bytes and exact JSON-escaped match size",
+          r_esc_cap.get("success") is True and r_esc_cap.get("count") == 1 and
+          r_esc_cap.get("response_size_capped") is True and r_esc_cap.get("next_cursor") == 1, r_esc_cap)
+
+    section("[v11.7] Codex 4th-pass regressions (save-state unknown/RTTI, bounded live scan, first-match byte cap)")
+    # 1. MemScan without ScanresultFolder/isSavingFirstScan reports saving_first_scan_state='unknown' (never false saved);
+    #    getProperty(ms, 'ScanresultFolder') fallback works on CE 7.5 published RTTI; only_one reports 'saved'.
+    rt.execute('''
+        _G.__p4_ms = nil
+        _G.getProperty = nil
+        _G.createMemScan = function()
+            local obj = {
+                OnScanDone = nil,
+                OnGuiUpdate = nil,
+                getProgress = function() return { TotalAddressesToScan = 10, CurrentlyScanned = 10, ResultsFound = 0 } end,
+                firstScan = function(...) end,
+                nextScan = function(...) end,
+                waitTillDone = function() end,
+                getOnlyResult = function() return 0x20000 end,
+                destroy = function() end,
+            }
+            _G.__p4_ms = obj
+            return obj
+        end
+    ''')
+    call("start_mem_scan", {"value": "1", "type": "dword", "wait_ms": 0})
+    rt.execute("_G.__p4_ms.OnScanDone()")
+    r_unk_save = call("poll_mem_scan")
+    call("cancel_mem_scan")
+    call("start_mem_scan", {"value": "1", "type": "dword", "only_one": True, "wait_ms": 0})
+    rt.execute("_G.__p4_ms.OnScanDone()")
+    r_only1_save = call("poll_mem_scan")
+    call("cancel_mem_scan")
+    check("MemScan without save metadata reports saving_first_scan_state='unknown' (and only_one reports 'saved')",
+          r_unk_save.get("saving_first_scan_state") == "unknown" and
+          r_unk_save.get("saving_first_scan") is None and
+          bool(r_unk_save.get("save_state_note")) and
+          r_only1_save.get("saving_first_scan_state") == "saved" and
+          r_only1_save.get("saving_first_scan") is False,
+          (r_unk_save, r_only1_save))
+
+    with tempfile.TemporaryDirectory() as tmpdir_rtti:
+        with open(os.path.join(tmpdir_rtti, "ADDRESSES.TMP"), "wb") as f:
+            f.write(b"1234")
+        with open(os.path.join(tmpdir_rtti, "MEMORY.TMP"), "wb") as f:
+            f.write(b"1234")
+        rt.globals()["__p4_rtti_dir"] = tmpdir_rtti
+        rt.execute('''
+            _G.getProperty = function(obj, name)
+                if name == "ScanresultFolder" then return _G.__p4_rtti_dir end
+                return nil
+            end
+        ''')
+        call("start_mem_scan", {"value": "1", "type": "dword", "wait_ms": 0})
+        rt.execute("_G.__p4_ms.OnScanDone()")
+        r_rtti_saving = call("poll_mem_scan")
+        with open(os.path.join(tmpdir_rtti, "ADDRESSES.FIRST"), "wb") as f:
+            f.write(b"1234")
+        with open(os.path.join(tmpdir_rtti, "MEMORY.FIRST"), "wb") as f:
+            f.write(b"1234")
+        r_rtti_saved = call("poll_mem_scan")
+        call("cancel_mem_scan")
+        rt.execute("_G.getProperty = nil")
+        check("getProperty(ms, 'ScanresultFolder') fallback detects active save then completion",
+              r_rtti_saving.get("saving_first_scan") is True and
+              r_rtti_saving.get("saving_first_scan_state") == "saving" and
+              r_rtti_saved.get("saving_first_scan") is False and
+              r_rtti_saved.get("saving_first_scan_state") == "saved",
+              (r_rtti_saving, r_rtti_saved))
+
+    # 2. Bounded memory scan without explicit protection skips enumMemoryRegions completely
+    #    (never stalls on slow full-process enumeration and sees newly allocated pages immediately)
+    rt.execute('''
+        _G.__p4_tick = 1000
+        _G.__p4_enum_calls = 0
+        _G.__p4_last_max_addr = nil
+        _G.__p4_regions = {
+            { BaseAddress = 0x20000, RegionSize = 0x1000, State = 0x1000, Protect = 0x04 },
+        }
+        _G.getTickCount = function() return _G.__p4_tick end
+        _G.enumMemoryRegions = function(maxAddr)
+            _G.__p4_enum_calls = _G.__p4_enum_calls + 1
+            _G.__p4_last_max_addr = maxAddr
+            _G.__p4_tick = _G.__p4_tick + 250
+            return _G.__p4_regions
+        end
+        _G.readBytes = function(addr, size, asTable)
+            local out = {}
+            for i = 0, size - 1 do
+                local a = addr + i
+                local b = 0
+                if a >= 0x90000 and a < 0x90008 then
+                    b = ({ 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00 })[a - 0x90000 + 1]
+                elseif a >= 0x91000 and a < 0x91008 then
+                    b = ({ 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00 })[a - 0x91000 + 1]
+                end
+                out[i + 1] = b
+            end
+            return out
+        end
+    ''')
+    # Populate the 15s process-wide regionCache first with an unbounded scan (missing 0x90000)
+    call("scan_objects", {"mode": "memory", "vtable_values": ["0x30000"], "refresh": True})
+    rt.execute("_G.__p4_enum_calls = 0")
+    # Now target allocates new writable 0x90000 + read-only 0x91000 inside the 15s TTL window!
+    rt.execute('''
+        _G.__p4_regions = {
+            { BaseAddress = 0x20000, RegionSize = 0x1000, State = 0x1000, Protect = 0x04 },
+            { BaseAddress = 0x90000, RegionSize = 0x1000, State = 0x1000, Protect = 0x04 },
+            { BaseAddress = 0x91000, RegionSize = 0x1000, State = 0x1000, Protect = 0x02 },
+        }
+    ''')
+    r_bnd_direct = call("scan_objects", {
+        "mode": "memory", "start_address": "0x90000", "size": 0x1000,
+        "vtable_values": ["0x30000"], "time_budget_ms": 100,
+    })
+    check("bounded memory scan without explicit protection skips enumMemoryRegions and finds newly allocated page",
+          r_bnd_direct.get("success") is True and r_bnd_direct.get("count") == 1 and
+          r_bnd_direct["matches"][0]["address"] == "0x00090000" and
+          r_bnd_direct.get("elapsed_ms") == 0 and rt.globals()["__p4_enum_calls"] == 0,
+          (r_bnd_direct, rt.globals()["__p4_enum_calls"]))
+
+    # 3. Bounded memory scan WITH explicit protection='+W':
+    #    - Never uses stale 15s process cache; passes maxAddress=boundEnd to enumMemoryRegions
+    #    - Honestly accounts for slow enumMemoryRegions in elapsed_ms (truncated when > time_budget_ms)
+    #    - Continuation cursor reuses bounded snapshot cleanly without livelocking and skips RO 0x91000
+    r_bnd_w1 = call("scan_objects", {
+        "mode": "memory", "start_address": "0x90000", "size": 0x2000, "protection": "+W",
+        "vtable_values": ["0x30000"], "time_budget_ms": 100,
+    })
+    enum_after_1 = rt.globals()["__p4_enum_calls"]
+    max_addr_1 = rt.globals()["__p4_last_max_addr"]
+    r_bnd_w2 = call("scan_objects", {
+        "mode": "memory", "start_address": "0x90000", "size": 0x2000, "protection": "+W",
+        "cursor": r_bnd_w1.get("next_cursor"),
+        "vtable_values": ["0x30000"], "time_budget_ms": 100,
+    })
+    enum_after_2 = rt.globals()["__p4_enum_calls"]
+    check("bounded memory scan with explicit +W refreshes live regions up to boundEnd, reports honest elapsed_ms, and resumes without livelock",
+          r_bnd_w1.get("truncated") is True and r_bnd_w1.get("elapsed_ms", 0) >= 250 and
+          max_addr_1 == 0x92000 and enum_after_1 == 1 and enum_after_2 == 1 and
+          r_bnd_w2.get("done") is True and r_bnd_w2.get("count") == 1 and
+          r_bnd_w2["matches"][0]["address"] == "0x00090000",
+          (r_bnd_w1, r_bnd_w2, max_addr_1, enum_after_1, enum_after_2))
+
+    # 3b. Bounded memory scan with optional getMemoryProtection fast path never calls enumMemoryRegions
+    rt.execute('''
+        _G.__p4_enum_calls = 0
+        _G.getMemoryProtection = function(addr)
+            if addr == 0x90000 then return { r = true, w = true, x = false } end
+            if addr == 0x91000 then return { r = true, w = false, x = false } end
+            return nil
+        end
+    ''')
+    r_bnd_prot = call("scan_objects", {
+        "mode": "memory", "start_address": "0x90000", "size": 0x2000, "protection": "+W",
+        "vtable_values": ["0x30000"],
+    })
+    rt.execute("_G.getMemoryProtection = nil")
+    check("bounded memory scan uses live getMemoryProtection when available with zero enumMemoryRegions calls",
+          r_bnd_prot.get("done") is True and r_bnd_prot.get("count") == 1 and
+          r_bnd_prot["matches"][0]["address"] == "0x00090000" and rt.globals()["__p4_enum_calls"] == 0,
+          (r_bnd_prot, rt.globals()["__p4_enum_calls"]))
+
+    # 4. Oversized FIRST match exceeding max_response_bytes fails cleanly instead of emitting oversized frame
+    rt.execute('''
+        _G.getTickCount = function() return 0 end
+        _G.readString = function() return string.rep("Z", 1500) end
+        _G.readBytes = function(addr, size, asTable)
+            local out = {}
+            for i = 1, size do
+                local off = (addr + i - 1) % 8
+                out[i] = ({ 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00 })[off + 1]
+            end
+            return out
+        end
+    ''')
+    r_big_addr = call("scan_objects", {
+        "mode": "addresses", "addresses": ["0x20000"],
+        "extract": [{"name": "huge", "offset": 0, "type": "string", "max_length": 2000}],
+        "max_response_bytes": 1200,
+    })
+    r_big_tbl = call("scan_objects", {
+        "mode": "table", "table_address": "0x20000", "count": 1, "stride": 8, "deref": False,
+        "extract": [{"name": "huge", "offset": 0, "type": "string", "max_length": 2000}],
+        "max_response_bytes": 1200,
+    })
+    r_big_mem = call("scan_objects", {
+        "mode": "memory", "start_address": "0x20000", "size": 8,
+        "vtable_values": ["0x30000"],
+        "extract": [{"name": "huge", "offset": 0, "type": "string", "max_length": 2000}],
+        "max_response_bytes": 1200,
+    })
+    check("first match exceeding max_response_bytes returns explicit response_size_exceeded error across modes",
+          all(
+              r.get("success") is False and r.get("response_size_exceeded") is True and
+              r.get("max_response_bytes") == 1200 and (r.get("match_bytes") or 0) > 1200
+              for r in (r_big_addr, r_big_tbl, r_big_mem)
+          ) and r_big_addr.get("next_cursor") == 0 and r_big_tbl.get("next_cursor") == 0 and
+          r_big_mem.get("next_cursor") == "0x00020000",
+          (r_big_addr, r_big_tbl, r_big_mem))
 
     section("[v11.7] evaluate_lua watchdog, yield guard, aob_scan alignment, cleanup & status")
     # Real wall-clock tick counter for watchdog test
