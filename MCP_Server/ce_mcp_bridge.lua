@@ -2152,8 +2152,13 @@ local function attachAsyncScanCallbacks(ms, job)
         ms.OnGuiUpdate = function(_, total, current, found)
             if job.cancelled or serverState.async_scan ~= job then return end
             local f = tonumber(found)
+            local t = tonumber(total)
+            local c = tonumber(current)
             if f and f > (job.peak_results_found or 0) then
                 job.peak_results_found = f
+            end
+            if f and t and t > 0 and c and c >= t then
+                job.completed_results_found = f
             end
         end
     end)
@@ -2163,6 +2168,9 @@ local function attachAsyncScanCallbacks(ms, job)
             local p = readMemScanProgress(ms)
             if p and p.results_found and p.results_found > (job.peak_results_found or 0) then
                 job.peak_results_found = p.results_found
+            end
+            if p and p.total_addresses > 0 and p.currently_scanned >= p.total_addresses and p.results_found > 0 then
+                job.completed_results_found = p.results_found
             end
             job.done = true
             job.state = "done"
@@ -2234,13 +2242,19 @@ local function finalizeAsyncScanJob(job, forceInit, autoInitLimit)
 
     -- On CE 7.5, TMemScan.GetProgress sums live scanner threads which are cleared
     -- before OnScanDone fires, so post-completion ResultsFound can read 0 even when
-    -- millions of addresses matched. Track peak live progress and defer eager
-    -- FoundList initialization whenever the final count is unknown on a large range.
+    -- millions of addresses matched. Any mid-scan peak_results_found is strictly a
+    -- lower bound (actual total can grow much larger before 100%), so only auto-init
+    -- when the completed count is confirmed <= limit or the scan range itself is
+    -- provably small enough to fit inside auto_init_limit.
     local observedPeak = job.peak_results_found
     local postFound = progress and progress.results_found or nil
-    local estimatedFound = nil
+    local postCompleteNonzero = (progress ~= nil and progress.total_addresses > 0
+        and progress.currently_scanned >= progress.total_addresses and postFound ~= nil and postFound > 0)
+        and postFound or nil
+    local confirmedFinal = job.completed_results_found or postCompleteNonzero
+    local observedLowerBound = nil
     if (observedPeak ~= nil and observedPeak > 0) or (postFound ~= nil and postFound > 0) then
-        estimatedFound = math.max(observedPeak or 0, postFound or 0)
+        observedLowerBound = math.max(observedPeak or 0, postFound or 0)
     end
 
     local fl = job.foundlist or serverState.scan_foundlist
@@ -2262,13 +2276,13 @@ local function finalizeAsyncScanJob(job, forceInit, autoInitLimit)
         elseif job.scan_option == "unknown" then
             canAutoInit = false
             initSkippedReason = "Initial unknown-value scan completed; skipped eager FoundList.initialize() to prevent CE freeze. Narrow with next_scan or call poll_mem_scan(force_initialize=true)."
-        elseif estimatedFound ~= nil and estimatedFound > limit then
+        elseif observedLowerBound ~= nil and observedLowerBound > limit then
             canAutoInit = false
             initSkippedReason = string.format(
-                "Observed %d results (> auto_init_limit %d); skipped eager FoundList.initialize() to prevent CE freeze. Narrow with next_scan or call poll_mem_scan(force_initialize=true).",
-                estimatedFound, limit
+                "Observed at least %d results (> auto_init_limit %d); skipped eager FoundList.initialize() to prevent CE freeze. Narrow with next_scan or call poll_mem_scan(force_initialize=true).",
+                observedLowerBound, limit
             )
-        elseif estimatedFound ~= nil and estimatedFound <= limit then
+        elseif confirmedFinal ~= nil and math.max(confirmedFinal, observedLowerBound or 0) <= limit then
             canAutoInit = true
         elseif maxPossibleHits <= limit and limit > 0 then
             -- Bounded small scan window: even worst-case hit count fits safely within auto_init_limit.
@@ -2276,7 +2290,7 @@ local function finalizeAsyncScanJob(job, forceInit, autoInitLimit)
         else
             canAutoInit = false
             initSkippedReason = string.format(
-                "Completed large-range MemScan with unknown post-completion count (CE resets GetProgress().ResultsFound after OnScanDone); skipped eager FoundList.initialize() (auto_init_limit=%d) to prevent CE freeze. Narrow with next_scan or call poll_mem_scan(force_initialize=true).",
+                "Completed large-range MemScan with unconfirmed final count (CE resets GetProgress().ResultsFound after OnScanDone; mid-scan progress is only a lower bound); skipped eager FoundList.initialize() (auto_init_limit=%d) to prevent CE freeze. Narrow with next_scan or call poll_mem_scan(force_initialize=true).",
                 limit
             )
         end
@@ -2305,17 +2319,18 @@ local function finalizeAsyncScanJob(job, forceInit, autoInitLimit)
                 }
             end
         else
-            count = estimatedFound
+            count = confirmedFinal or observedLowerBound
         end
     end
 
-    local reportedResultsFound = initialized and count or estimatedFound
+    local reportedResultsFound = initialized and count or (confirmedFinal or observedLowerBound)
     return {
         success = true,
         job_id = job.id,
         status = "done",
         count = count,
         results_found = reportedResultsFound,
+        observed_min_results = (not initialized) and observedLowerBound or nil,
         count_authoritative = initialized,
         foundlist_initialized = initialized,
         start_address = toHex(job.start_address),
@@ -2499,6 +2514,7 @@ local function cmd_start_mem_scan(params)
         end_address = endAddr,
         alignment = alignNum,
         peak_results_found = nil,
+        completed_results_found = nil,
         started_at = getTickCount(),
         completed_at = nil,
     }
@@ -2787,6 +2803,7 @@ local function cmd_next_scan(params)
         job.state = "running"
         job.scan_option = scanType
         job.peak_results_found = nil
+        job.completed_results_found = nil
         job.started_at = getTickCount()
         job.completed_at = nil
         attachAsyncScanCallbacks(ms, job)
@@ -4855,7 +4872,6 @@ local function scanObjectsTable(params, ctx)
     local cursor = math.max(math.floor(tonumber(params.cursor) or 0), 0)
     local endIdx = math.min(totalCount, cursor + maxEntries)
     local sliceItems = math.max(1, math.floor(262144 / stride))
-    local pageItems = math.max(1, math.floor(4096 / stride))
     local usePageFallback = false
     local idx = cursor
     local matches = {}
@@ -4871,9 +4887,11 @@ local function scanObjectsTable(params, ctx)
         end
 
         local sliceStartIdx = idx
-        local targetItems = usePageFallback and pageItems or sliceItems
-        local batchCount = math.min(targetItems, endIdx - sliceStartIdx)
         local sliceBase = tableAddr + sliceStartIdx * stride
+        local bytesToPageEnd = 4096 - (sliceBase % 4096)
+        local pageBoundedItems = math.max(1, math.floor(bytesToPageEnd / stride))
+        local targetItems = usePageFallback and pageBoundedItems or sliceItems
+        local batchCount = math.min(targetItems, endIdx - sliceStartIdx)
         local ok, sliceBuf = pcall(readBytes, sliceBase, batchCount * stride, true)
 
         if ok and type(sliceBuf) == "table" and #sliceBuf >= stride then
@@ -4920,19 +4938,19 @@ local function scanObjectsTable(params, ctx)
             end
             if truncated or #matches >= limit then break end
             if readableItems < batchCount then
-                -- Short bulk read (likely hit a guard/unmapped page): switch to page-sized
+                -- Short bulk read (likely hit a guard/unmapped page): switch to page-bounded
                 -- probing from the exact unread item instead of skipping the whole 256 KB slice.
                 usePageFallback = true
             else
                 usePageFallback = false
             end
-        elseif (not usePageFallback) and batchCount > pageItems then
-            -- Retry from the same index at 4 KB page granularity before skipping any entries.
+        elseif (not usePageFallback) and batchCount > pageBoundedItems then
+            -- Bulk read failed (all-or-nothing ReadProcessMemory crossing a bad page):
+            -- retry from the same index bounded strictly within the current 4 KB page.
             usePageFallback = true
         else
             -- Skip only the unreadable page (or single straddling item) and probe the next page.
-            local nextPageAddr = (math.floor(sliceBase / 4096) + 1) * 4096
-            local skipItems = math.max(1, math.min(batchCount, math.ceil((nextPageAddr - sliceBase) / stride)))
+            local skipItems = math.max(1, math.min(batchCount, math.ceil(bytesToPageEnd / stride)))
             unreadableEntries = unreadableEntries + skipItems
             idx = sliceStartIdx + skipItems
             usePageFallback = true
@@ -4992,7 +5010,6 @@ local function scanObjectsChunkedTable(params, ctx)
     local cursor = math.max(math.floor(tonumber(params.cursor) or 0), 0)
     local endIdx = math.min(totalCount, cursor + maxEntries)
     local sliceItems = math.max(1, math.floor(262144 / stride))
-    local pageItems = math.max(1, math.floor(4096 / stride))
     local usePageFallback = false
     local idx = cursor
     local cachedChunkIdx = -1
@@ -5024,9 +5041,11 @@ local function scanObjectsChunkedTable(params, ctx)
             scannedEntries = scannedEntries + chunkRem
             idx = sliceStartIdx + chunkRem
         else
-            local targetItems = usePageFallback and pageItems or sliceItems
-            local batchCount = math.min(targetItems, chunkRem)
             local sliceBase = cachedChunkBase + elemInChunk * stride
+            local bytesToPageEnd = 4096 - (sliceBase % 4096)
+            local pageBoundedItems = math.max(1, math.floor(bytesToPageEnd / stride))
+            local targetItems = usePageFallback and pageBoundedItems or sliceItems
+            local batchCount = math.min(targetItems, chunkRem)
             local ok, sliceBuf = pcall(readBytes, sliceBase, batchCount * stride, true)
             if ok and type(sliceBuf) == "table" and #sliceBuf >= stride then
                 local readableItems = math.min(batchCount, math.floor(#sliceBuf / stride))
@@ -5076,11 +5095,10 @@ local function scanObjectsChunkedTable(params, ctx)
                 else
                     usePageFallback = false
                 end
-            elseif (not usePageFallback) and batchCount > pageItems then
+            elseif (not usePageFallback) and batchCount > pageBoundedItems then
                 usePageFallback = true
             else
-                local nextPageAddr = (math.floor(sliceBase / 4096) + 1) * 4096
-                local skipItems = math.max(1, math.min(batchCount, math.ceil((nextPageAddr - sliceBase) / stride)))
+                local skipItems = math.max(1, math.min(batchCount, math.ceil(bytesToPageEnd / stride)))
                 unreadableEntries = unreadableEntries + skipItems
                 idx = sliceStartIdx + skipItems
                 usePageFallback = true
@@ -5336,9 +5354,17 @@ local function scanObjectsMemory(params, ctx)
             end
             local chunkAddr = spanStart + off
             local rem = spanSize - off
-            local stepCap = usePageChunk and math.min(4096, rem) or math.min(chunkSize, rem)
-            local ownedLen = stepCap
-            local readLen = math.min(stepCap + tailNeed, rem)
+            local bytesToPageEnd = 4096 - (chunkAddr % 4096)
+            local ownedLen, readLen
+            if usePageChunk then
+                -- Strictly stay within the current 4 KB page so an all-or-nothing
+                -- ReadProcessMemory failure on the next page never drops readable bytes here.
+                ownedLen = math.min(bytesToPageEnd, rem)
+                readLen = ownedLen
+            else
+                ownedLen = math.min(chunkSize, rem)
+                readLen = math.min(chunkSize + tailNeed, rem)
+            end
             local ok, buf = pcall(readBytes, chunkAddr, readLen, true)
             local bufLen = (ok and type(buf) == "table") and #buf or 0
 
@@ -5412,12 +5438,12 @@ local function scanObjectsMemory(params, ctx)
                 else
                     usePageChunk = false
                 end
-            elseif (not usePageChunk) and ownedLen > 4096 then
-                -- Bulk 128 KB read failed: retry from the same offset at 4 KB page granularity
-                -- so readable pages later in the span are never skipped.
+            elseif (not usePageChunk) and readLen > bytesToPageEnd then
+                -- Bulk read crossed a 4 KB boundary and failed all-or-nothing: retry
+                -- from the same offset strictly within the current 4 KB page.
                 usePageChunk = true
             else
-                local pageStep = math.min(rem, 4096 - (chunkAddr % 4096))
+                local pageStep = math.min(rem, bytesToPageEnd)
                 if pageStep <= 0 then pageStep = math.min(rem, 4096) end
                 unreadableBytes = unreadableBytes + pageStep
                 off = off + pageStep

@@ -2228,6 +2228,17 @@ def test_large_object_scan_and_async_memscan():
     check("OnGuiUpdate peak_results_found survives CE 7.5 post-scan reset to 0",
           r_peak.get("foundlist_initialized") is False and r_peak.get("results_found") == 2500000, r_peak)
 
+    # Mid-scan OnGuiUpdate <= auto_init_limit (20% progress) is ONLY a lower bound -> must still defer on CE 7.5!
+    call("cancel_mem_scan")
+    rt.globals()["__ce75_fl_inits"] = 0
+    call("start_mem_scan", {"value": "100", "type": "dword", "wait_ms": 0, "auto_init_limit": 500000})
+    rt.execute("_G.__ce75_ms.OnGuiUpdate(_G.__ce75_ms, 1000, 200, 120000); _G.__ce75_progress_found = 0; _G.__ce75_ms.OnScanDone()")
+    r_mid = call("poll_mem_scan")
+    check("mid-scan OnGuiUpdate <= auto_init_limit (20% done) does NOT trigger eager FoundList init on CE 7.5",
+          r_mid.get("foundlist_initialized") is False and r_mid.get("observed_min_results") == 120000 and
+          r_mid.get("count_authoritative") is False and rt.globals()["__ce75_fl_inits"] == 0,
+          (r_mid, rt.globals()["__ce75_fl_inits"]))
+
     # Reject mem_private/mem_image/mem_mapped when setSpecialScanOptionsOverride is absent or errors
     call("cancel_mem_scan")
     rt.globals()["__ce75_destroys"] = 0
@@ -2390,6 +2401,40 @@ def test_large_object_scan_and_async_memscan():
           [m["address"] for m in r_gap_mem["matches"]] == ["0x61000000", "0x61002000"] and
           r_gap_mem.get("unreadable_bytes") == 4096,
           (r_gap_tbl, r_gap_mem))
+
+    # Strict all-or-nothing ReadProcessMemory (returns nil whenever ANY byte enters bad page)
+    # with non-page-aligned start 0x61000F00!
+    rt.execute('''
+        local amem2 = {}
+        local function w64(a, v) for i=0,7 do amem2[a+i] = (v >> (i*8)) & 0xFF end end
+        local function w32(a, v) for i=0,3 do amem2[a+i] = (v >> (i*8)) & 0xFF end end
+        w64(0x61000F00, 0x140010000); w32(0x61000F08, 999)
+        w64(0x61002000, 0x140010000); w32(0x61002008, 999)
+        _G.readBytes = function(addr, size, asTable)
+            local badStart, badEnd = 0x61001000, 0x61002000
+            if addr < badEnd and (addr + size) > badStart then
+                return nil -- strict all-or-nothing RPM failure!
+            end
+            local out = {}
+            for i = 0, size - 1 do out[i + 1] = amem2[addr + i] or 0 end
+            return out
+        end
+    ''')
+    r_strict_tbl = call("scan_objects", {
+        "mode": "table", "table_address": "0x61000F00", "count": 288, "stride": 16, "deref": False,
+        "filters": [{"offset": 8, "type": "dword", "op": "eq", "value": 999}],
+    })
+    r_strict_mem = call("scan_objects", {
+        "mode": "memory", "start_address": "0x61000F00", "size": 0x1200, "alignment": 8,
+        "vtable_values": ["0x140010000"],
+        "filters": [{"offset": 8, "type": "dword", "op": "eq", "value": 999}],
+    })
+    check("strict all-or-nothing ReadProcessMemory + non-page-aligned start recovers pages before and after gap",
+          [m["address"] for m in r_strict_tbl["matches"]] == ["0x61000F00", "0x61002000"] and
+          r_strict_tbl.get("unreadable_entries") == 256 and
+          [m["address"] for m in r_strict_mem["matches"]] == ["0x61000F00", "0x61002000"] and
+          r_strict_mem.get("unreadable_bytes") == 4096,
+          (r_strict_tbl, r_strict_mem))
 
     section("[v11.7] evaluate_lua watchdog, yield guard, aob_scan alignment, cleanup & status")
     # Real wall-clock tick counter for watchdog test

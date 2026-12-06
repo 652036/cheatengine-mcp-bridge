@@ -20,7 +20,7 @@ A hardened, high-throughput **Model Context Protocol (MCP)** server and Cheat En
 - **Hot-reloadable Lua dispatcher**: Re-executing `ce_mcp_bridge.lua` updates handlers in place without stopping an active pipe worker or deadlocking Cheat Engine.
 - **Safe bounded hardware breakpoints**: Refuses implicit debugger auto-start from synchronous pipe dispatch, verifies native install/remove state against CE's breakpoint list, defaults to `one_shot=True` + `max_triggers=256`, supports register/memory pre-capture conditions, and captures stack frames via single bulk reads while preserving `[RSP + i*ptrSize]` offsets.
 - **Large x64 process & multi-million-object scanning (`scan_objects`, async `MemScan`)**: Built for full-heap and multi-million-object workloads (e.g. Unreal `FUObjectArray`/`GObjects`, strided pointer/inline arrays, huge `FoundList` filtering, and full-heap vtable/RTTI/field scans) using bulk 128–256 KB reads, cached `vtable -> RTTI` resolution + module-range pre-filtering, throttled UI message pumping (~25 ms), strict `time_budget_ms` + `next_cursor` pagination, native multi-threaded async `MemScan` (`start_mem_scan`/`poll_mem_scan`/`cancel_mem_scan`) with `auto_init_limit` freeze guards, and a coroutine-isolated `evaluate_lua` watchdog that aborts runaway loops without freezing Cheat Engine.
-- **Standalone diagnostics & 341 offline checks**: Includes `check_pipe.py` (zero `mcp` dependency) plus offline Lua 5.3/5.4 (286 checks) and Python/isolated-pipe (55 tests, 41 subtests) regression suites.
+- **Standalone diagnostics & 343 offline checks**: Includes `check_pipe.py` (zero `mcp` dependency) plus offline Lua 5.3/5.4 (288 checks) and Python/isolated-pipe (55 tests, 41 subtests) regression suites.
 
 ---
 
@@ -215,7 +215,7 @@ MCP_Server/
 ├── mcp_cheatengine.py          # FastMCP Python server (overlapped Win32 named-pipe client)
 ├── check_pipe.py               # Standalone pipe diagnostic CLI (pywin32 only)
 ├── requirements.txt            # Runtime Python dependencies
-├── test_offline.py             # Offline Lua 5.3/5.4 regression suite (286 checks via lupa)
+├── test_offline.py             # Offline Lua 5.3/5.4 regression suite (288 checks via lupa)
 ├── test_server_threading.py    # Offline FastMCP threading, validation & pipe tests (38 tests)
 ├── test_check_pipe.py          # Offline check_pipe.py & isolated named-pipe tests (17 tests)
 └── test_mcp.py                 # Live integration suite (requires CE + attached process)
