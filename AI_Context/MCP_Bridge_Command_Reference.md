@@ -1026,7 +1026,7 @@ Completed one-shot/capped state is retained after the hardware slot is released.
 → {"success": true, "result": "2", "result_type": "number", "serialized": false, "elapsed_ms": 0}
 ```
 
-> **Caution**: If the script exceeds `time_budget_ms`, the bridge aborts it cleanly (`success: false, timed_out: true`) without freezing Cheat Engine. Split multi-million-object loops into cursor batches or use `scan_objects` / `start_mem_scan`.
+> **Caution**: If the script exceeds `time_budget_ms`, the bridge aborts runaway Lua loops cleanly (`success: false, timed_out: true`) without freezing Cheat Engine. Lua instruction hooks cannot interrupt blocking native C/CE calls (such as `sleep()`) mid-call; native overruns are detected and reported (`native_call_overrun: true`) once the call returns. Split multi-million-object loops into cursor batches or use `scan_objects` / `start_mem_scan`.
 
 ---
 
