@@ -559,8 +559,9 @@ class FileAndSummaryTests(unittest.TestCase):
 
         client = check_pipe.PipeClient()
         client.handle = object()
-        with patch.object(check_pipe.win32file, "ReadFile", side_effect=fake_readfile), \
-             patch.object(check_pipe.win32event, "CreateEvent", return_value=object()), \
+        overlapped = Mock(hEvent=object())
+        with patch.object(client, "_get_overlapped", return_value=overlapped), \
+             patch.object(check_pipe.win32file, "ReadFile", side_effect=fake_readfile), \
              patch.object(check_pipe.win32event, "ResetEvent"), \
              patch.object(check_pipe.win32event, "WaitForSingleObject", return_value=check_pipe.win32con.WAIT_OBJECT_0), \
              patch.object(check_pipe.win32file, "GetOverlappedResult", side_effect=lambda *_: self._last_n):
