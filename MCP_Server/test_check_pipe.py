@@ -133,13 +133,15 @@ class PipeClientConnectTests(unittest.TestCase):
             check_pipe.win32file,
             "CreateFile",
             side_effect=[missing, missing, fake_handle],
-        ) as create_file, patch.object(check_pipe.time, "sleep") as sleep_mock:
+        ) as create_file, patch.object(check_pipe.time, "sleep") as sleep_mock, \
+             patch.object(client, "_verify_pipe_server_identity", return_value=True):
             self.assertTrue(client.connect())
         self.assertIs(client.handle, fake_handle)
         self.assertEqual(create_file.call_count, 3)
         self.assertEqual(sleep_mock.call_count, 2)
         flags = create_file.call_args[0][5]
-        self.assertEqual(flags, check_pipe.win32con.FILE_FLAG_OVERLAPPED)
+        self.assertEqual(flags, check_pipe._PIPE_OPEN_FLAGS)
+        self.assertTrue(flags & check_pipe.win32con.FILE_FLAG_OVERLAPPED)
 
     def test_connect_rides_out_transient_pipe_busy(self):
         client = check_pipe.PipeClient(r"\\.\pipe\CE_MCP_mock_busy", connect_wait_ms=2500)
@@ -151,7 +153,8 @@ class PipeClientConnectTests(unittest.TestCase):
             check_pipe.win32file,
             "CreateFile",
             side_effect=[busy, fake_handle],
-        ) as create_file, patch.object(check_pipe.win32pipe, "WaitNamedPipe") as wait_pipe:
+        ) as create_file, patch.object(check_pipe.win32pipe, "WaitNamedPipe") as wait_pipe, \
+             patch.object(client, "_verify_pipe_server_identity", return_value=True):
             self.assertTrue(client.connect())
         self.assertIs(client.handle, fake_handle)
         self.assertEqual(create_file.call_count, 2)

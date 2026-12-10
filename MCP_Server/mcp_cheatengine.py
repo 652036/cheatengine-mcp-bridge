@@ -114,7 +114,8 @@ ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY = _pipe.ERROR_FILE_NOT_FOUND, _pipe.ERROR_
 
 
 def debug_log(msg):
-    print(f"[MCP CE] {msg}", file=sys.stderr, flush=True)
+    token = globals().get("CE_AUTH_TOKEN")
+    print(f"[MCP CE] {_pipe.redact_secret(msg, token)}", file=sys.stderr, flush=True)
 
 
 def format_result(result):
@@ -144,7 +145,8 @@ CE_CONNECT_WAIT_MS = max(100, _read_int_env("CE_MCP_CONNECT_WAIT_MS", 3000))
 CE_CONNECT_RETRIES = max(1, _read_int_env("CE_MCP_CONNECT_RETRIES", 3))
 CE_CONNECT_RETRY_DELAY_MS = max(0, _read_int_env("CE_MCP_CONNECT_RETRY_DELAY_MS", 250))
 MAX_SCAN_BUDGET = min(max(1, _read_int_env("CE_MCP_MAX_SCAN_BUDGET", 200000)), 200000)
-MAX_REQUEST_BYTES, MAX_WRITE_MEMORY_BYTES = _pipe.MAX_REQUEST_BYTES, 65536
+MAX_REQUEST_BYTES, MAX_WRITE_MEMORY_BYTES, MAX_WRITE_STRING_BYTES = _pipe.MAX_REQUEST_BYTES, 65536, 65536
+MAX_POINTER_CHAIN_DEPTH, MAX_BP_STACK_DEPTH, MAX_BP_CONDITIONS = 64, 64, 32
 MAX_RESPONSE_BYTES = max(1024 * 1024, _read_int_env("CE_MCP_MAX_RESPONSE_BYTES", 64 * 1024 * 1024))
 MAX_LOCAL_FILE_BYTES = max(1024 * 1024, _read_int_env("CE_MCP_MAX_LOCAL_FILE_BYTES", 16 * 1024 * 1024))
 CE_IDLE_DISCONNECT_MS = _read_int_env("CE_MCP_IDLE_DISCONNECT_MS", 3000)
@@ -214,13 +216,39 @@ def _validate_write_bytes(data) -> list[int]:
     return validated
 
 
-def _read_text_file_robust(file_path: str, encoding: str = "auto") -> tuple[str, str, str]:
-    if not isinstance(file_path, str) or not file_path.strip():
-        raise ValueError("file_path must be a non-empty string")
-    path = Path(file_path.strip()).expanduser()
-    path = (Path.cwd() / path).resolve() if not path.is_absolute() else path.resolve()
-    text, used_encoding = _pipe.read_text_file(path, max_bytes=MAX_LOCAL_FILE_BYTES, encoding=encoding)
-    return text, used_encoding, str(path)
+def _validate_pointer_offsets(offsets) -> list[int]:
+    if not isinstance(offsets, Sequence) or isinstance(offsets, (str, bytes, bytearray)):
+        raise ValueError("offsets must be a sequence of integers")
+    if len(offsets) > MAX_POINTER_CHAIN_DEPTH:
+        raise ValueError(f"offsets length {len(offsets)} exceeds maximum of {MAX_POINTER_CHAIN_DEPTH}")
+    validated: list[int] = []
+    for idx, value in enumerate(offsets):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"offsets[{idx}] must be an integer, got {value!r}")
+        validated.append(value)
+    return validated
+
+
+def _validate_write_string(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"value must be a string, got {type(value).__name__}")
+    encoded_len = len(value.encode("utf-8"))
+    if encoded_len > MAX_WRITE_STRING_BYTES:
+        raise ValueError(f"string length {encoded_len} bytes exceeds maximum of {MAX_WRITE_STRING_BYTES}")
+    return value
+
+
+def _get_allowed_file_roots() -> tuple[Path, ...]:
+    return _pipe.parse_allowed_roots()
+
+
+def _read_text_file_robust(file_path: str, encoding: str = "auto", *, allowed_roots=None, require_allowed_roots: bool = False) -> tuple[str, str, str]:
+    roots = os.getenv("CE_MCP_ALLOWED_FILE_ROOTS", "") if allowed_roots is None else allowed_roots
+    text, used_encoding, resolved = _pipe.read_text_file_with_path(
+        file_path, max_bytes=MAX_LOCAL_FILE_BYTES, encoding=encoding,
+        allowed_roots=roots, require_allowed_roots=require_allowed_roots,
+    )
+    return text, used_encoding, str(resolved)
 
 
 def _attach_source_metadata(result, source_path: str, source_encoding: str, source_size: int):
@@ -450,14 +478,14 @@ for _name, _doc, _specs, _kw in (
     ("read_memory", "Read raw bytes from memory. Set include_bytes=False for hex string only.", (("address", str), ("size", int, 256, (1, 65536)), ("include_bytes", bool, True, bool)), {}),
     ("read_integer", "Read a number from memory. Types: byte, word, dword, qword, float, double.", (("address", str), ("type", str, "dword")), {}),
     ("read_string", "Read a string from memory (ASCII or Wide/UTF-16).", (("address", str), ("max_length", int, 256, (1, 65536)), ("wide", bool, False)), {}),
-    ("read_pointer_chain", "Follow a multi-level pointer chain and return analysis of every step.", (("base", str), ("offsets", list[int])), {}),
+    ("read_pointer_chain", "Follow a multi-level pointer chain and return analysis of every step.", (("base", str), ("offsets", list[int], _EMPTY, _validate_pointer_offsets)), {}),
     ("checksum_memory", "Calculate MD5 checksum of a memory region to detect changes.", (("address", str), ("size", int, _EMPTY, (1, 16777216))), {}),
     ("get_scan_results", "Get paginated results from the last 'scan_all' or 'start_mem_scan' under time_budget_ms. Narrow with next_scan or pass force_initialize=True if matches exceed auto_init_limit.", (("max", int, 100, (1, 10000)), ("offset", int, 0, (0, None)), ("force_initialize", bool, False, bool), ("auto_init_limit", int, 500000, (0, 5000000)), ("time_budget_ms", int, 3000, (100, 10000))), {}),
     ("poll_mem_scan", "Poll the background MemScan started by start_mem_scan ('running', 'done', or 'idle').", (("wait_ms", int, 0, (0, 10000)), ("force_initialize", bool, False, bool), ("auto_init_limit", int, 500000, (0, 5000000)), ("timeout_ms", int, 30000)), {"max_retries": 1, "timeout_clamp": (1000, 60000)}),
     ("cancel_mem_scan", "Safely cancel or release any active or retained MemScan/FoundList without freezing CE.", (), {"max_retries": 1}),
     ("write_integer", "Write a number to memory. Types: byte, word, dword, qword, float, double.", (("address", str), ("value", int | float), ("type", str, "dword")), {}),
     ("write_memory", "Write raw bytes to memory.", (("address", str), ("bytes", list[StrictInt], _EMPTY, _validate_write_bytes)), {}),
-    ("write_string", "Write a string to memory (ASCII or Wide/UTF-16).", (("address", str), ("value", str), ("wide", bool, False)), {}),
+    ("write_string", "Write a string to memory (ASCII or Wide/UTF-16).", (("address", str), ("value", str, _EMPTY, _validate_write_string), ("wide", bool, False)), {}),
     ("generate_signature", "Generate a unique AOB signature that can find this specific address again.", (("address", str),), {}),
     ("get_memory_regions", "List committed, readable memory regions. Optional filter like '+X', '+W-C'.", (("max", int, 100, (1, 5000)), ("protection", str, "", None, True), ("refresh", bool, False, bool, True)), {}),
     ("enum_memory_regions_full", "Enumerate ALL memory regions in the process (Native EnumMemoryRegions).", (("max", int, 500, (1, 5000)), ("refresh", bool, False, bool, True)), {}),
@@ -495,10 +523,34 @@ def _window_scan(method: str, base: dict, limit: int, max_limit: int, start_addr
     return format_result(ce_client.send_command(method, base, timeout_ms=_clamp_int(timeout_ms, 1000, 60000), max_retries=1))
 
 def _bp_call(method: str, address: str, id: str | None, capture_registers: bool, capture_stack: bool, stack_depth: int, one_shot: bool, max_hits: int | None, max_triggers: int, conditions: list[dict] | None, **extra) -> str:
-    params = {"address": address, "id": id, **extra, "capture_registers": capture_registers, "capture_stack": capture_stack, "stack_depth": stack_depth, "one_shot": one_shot, "max_triggers": max_triggers, "conditions": conditions or []}
+    _check_list_limit("conditions", conditions, MAX_BP_CONDITIONS)
+    _check_membership_limits("conditions", conditions, 256)
+    params = {
+        "address": address, "id": id, **extra,
+        "capture_registers": bool(capture_registers), "capture_stack": bool(capture_stack),
+        "stack_depth": _clamp_int(stack_depth, 1, MAX_BP_STACK_DEPTH),
+        "one_shot": bool(one_shot), "max_triggers": _clamp_int(max_triggers, 0, 10000),
+        "conditions": conditions or [],
+    }
     if max_hits is not None:
-        params["max_hits"] = max_hits
+        params["max_hits"] = _clamp_int(max_hits, 0, 500)
     return format_result(ce_client.send_command(method, params, timeout_ms=CE_BREAKPOINT_TIMEOUT_MS, max_retries=1))
+
+
+def _check_list_limit(name: str, values, limit: int) -> None:
+    if values is not None and len(values) > limit:
+        raise ValueError(f"{name} length {len(values)} exceeds maximum of {limit}")
+
+
+def _check_membership_limits(name: str, entries: list[dict] | None, limit: int) -> None:
+    for index, entry in enumerate(entries or []):
+        operator = entry.get("op", entry.get("operator"))
+        if isinstance(operator, str) and operator.lower() == "in":
+            values = entry.get("values")
+            if not isinstance(values, (list, tuple)):
+                raise ValueError(f"{name}[{index}].values must be an array")
+            _check_list_limit(f"{name}[{index}].values", values, limit)
+
 
 def _eval_lua_cmd(code: str, structured: bool, time_budget_ms: int):
     budget = _clamp_int(time_budget_ms, 0, 300000)
@@ -507,7 +559,9 @@ def _eval_lua_cmd(code: str, structured: bool, time_budget_ms: int):
 @threaded_tool()
 def read_pointer(address: str, offsets: list[int] | None = None) -> str:
     """Read one pointer at address, or follow a pointer chain if offsets are provided."""
-    return format_result(ce_client.send_command("read_pointer_chain", {"base": address, "offsets": offsets}) if offsets else ce_client.send_command("read_pointer", {"address": address}))
+    if offsets:
+        return format_result(ce_client.send_command("read_pointer_chain", {"base": address, "offsets": _validate_pointer_offsets(offsets)}))
+    return format_result(ce_client.send_command("read_pointer", {"address": address}))
 @threaded_tool()
 def scan_all(value: str | int | float, type: str = "dword", protection: str = "+W-C", start_address: str = "", size: int = 0, max_scan: int = MAX_SCAN_BUDGET) -> str:
     """Unified memory scanner capped to one 200,000-address window per call."""
@@ -560,6 +614,11 @@ def scan_objects(
     "op": "eq|ne|lt|le|gt|ge|between|in|mask_eq|contains|prefix|valid_ptr", "value": ..., "value2": ..., "values": [...], "mask": ...}.
     Extract: {"name": "hp", "offset": 0x10, "type": "float"}."""
     valid_align = _validate_alignment(alignment, allow_none=True)
+    _check_list_limit("addresses", addresses, 10000)
+    _check_list_limit("vtable_values", vtable_values, 4096)
+    _check_list_limit("filters", filters, 32)
+    _check_list_limit("extract", extract, 32)
+    _check_membership_limits("filters", filters, 4096)
     params: dict = {
         "mode": mode, "chunk_elements": _clamp_int(chunk_elements, 1, 1048576), "pointer_offset": _clamp_int(pointer_offset, 0, 65536),
         "base_offset": _clamp_int(base_offset, -16777216, 16777216), "max_windows": _clamp_int(max_windows, 1, 256),
@@ -628,13 +687,13 @@ def auto_assemble(script: str = "", id: str = "last", disable: bool = False) -> 
     return format_result(ce_client.send_command("auto_assemble", params))
 @threaded_tool()
 def evaluate_lua_file(file_path: str, encoding: str = "auto", structured: bool = False, time_budget_ms: int = 30000) -> str:
-    """Load Lua code from a local file and execute it in Cheat Engine with an anti-freeze watchdog."""
-    code, used_encoding, resolved_path = _read_text_file_robust(file_path, encoding)
+    """Load Lua code from a local file inside CE_MCP_ALLOWED_FILE_ROOTS and execute it in Cheat Engine with an anti-freeze watchdog."""
+    code, used_encoding, resolved_path = _read_text_file_robust(file_path, encoding, require_allowed_roots=True)
     return format_result(_attach_source_metadata(_eval_lua_cmd(code, structured, time_budget_ms), resolved_path, used_encoding, len(code)))
 @threaded_tool()
 def auto_assemble_file(file_path: str, encoding: str = "auto", id: str = "last") -> str:
-    """Load an AutoAssembler script from a local file and execute it."""
-    script, used_encoding, resolved_path = _read_text_file_robust(file_path, encoding)
+    """Load an AutoAssembler script from a local file inside CE_MCP_ALLOWED_FILE_ROOTS and execute it."""
+    script, used_encoding, resolved_path = _read_text_file_robust(file_path, encoding, require_allowed_roots=True)
     result = ce_client.send_command("auto_assemble", {"script": script, "id": id, "disable": False})
     return format_result(_attach_source_metadata(result, resolved_path, used_encoding, len(script)))
 @threaded_tool()
@@ -643,7 +702,11 @@ def status() -> str:
     result = ce_client.send_command("status")
     if isinstance(result, dict):
         result = dict(result)
-        result["mcp_client"] = {"pipe": PIPE_NAME, "idle_disconnect_ms": CE_IDLE_DISCONNECT_MS, "timeout_ms": CE_READ_TIMEOUT_MS, "lock_timeout_ms": CE_LOCK_TIMEOUT_MS, "auth_configured": bool(CE_AUTH_TOKEN)}
+        result["mcp_client"] = {
+            "pipe": PIPE_NAME, "idle_disconnect_ms": CE_IDLE_DISCONNECT_MS, "timeout_ms": CE_READ_TIMEOUT_MS,
+            "lock_timeout_ms": CE_LOCK_TIMEOUT_MS, "auth_configured": bool(CE_AUTH_TOKEN),
+            "allowed_file_roots_configured": bool(_get_allowed_file_roots()),
+        }
     return format_result(result)
 @threaded_tool()
 def disconnect() -> str:

@@ -5,7 +5,7 @@
 
 Requires only stdlib + pywin32 (deliberately not the `mcp` package).
 """
-import argparse, json, os, stat, struct, sys, time
+import argparse, json, os, re, stat, struct, sys, time
 from pathlib import Path
 
 try:
@@ -16,8 +16,18 @@ except ImportError:
 
 DEFAULT_PIPE_NAME = "CE_MCP_Bridge_v99"
 DEFAULT_TIMEOUT_MS, MIN_TIMEOUT_MS = 15000, 1000
-MAX_REQUEST_BYTES, DEFAULT_MAX_LOCAL_FILE_BYTES = 100 * 1024 * 1024, 16 * 1024 * 1024
+DEFAULT_MAX_REQUEST_BYTES, HARD_MAX_REQUEST_BYTES = 32 * 1024 * 1024, 100 * 1024 * 1024
+DEFAULT_MAX_LOCAL_FILE_BYTES = 16 * 1024 * 1024
+MAX_AUTH_TOKEN_BYTES = 4096
+MAX_REPEAT_COUNT = 1000
+MAX_PIPE_SHORT_NAME_LEN = 247
+_PIPE_SHORT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_OPERATION_ABORTED = 2, 231, 995
+_PIPE_OPEN_FLAGS = (
+    win32con.FILE_FLAG_OVERLAPPED
+    | getattr(win32con, "SECURITY_SQOS_PRESENT", 0x00100000)
+    | getattr(win32con, "SECURITY_ANONYMOUS", 0x00000000)
+)
 _IO_CHUNK_CAP, _FIRST_READ_CAP = 1 << 20, 65536
 _U32_STRUCT = struct.Struct("<I")
 _PACK_U32, _UNPACK_U32 = _U32_STRUCT.pack, _U32_STRUCT.unpack
@@ -37,16 +47,42 @@ def _read_int_env(name, default, on_invalid=None):
         return default
 
 
+MAX_REQUEST_BYTES = max(65536, min(HARD_MAX_REQUEST_BYTES, _read_int_env("CE_MCP_MAX_REQUEST_BYTES", DEFAULT_MAX_REQUEST_BYTES)))
 MAX_RESPONSE_BYTES = max(1024 * 1024, _read_int_env("CE_MCP_MAX_RESPONSE_BYTES", 64 * 1024 * 1024))
 MAX_LOCAL_FILE_BYTES = max(1024 * 1024, _read_int_env("CE_MCP_MAX_LOCAL_FILE_BYTES", DEFAULT_MAX_LOCAL_FILE_BYTES))
 
 
+def redact_secret(text, secret):
+    """Replace any occurrence of secret in text with '[REDACTED]'."""
+    s = str(text)
+    if secret and isinstance(secret, str):
+        return s.replace(secret, "[REDACTED]")
+    return s
+
+
 def normalize_pipe_name(name=None):
-    """Resolve explicit pipe name, CE_MCP_PIPE_NAME fallback, or default pipe path."""
-    resolved = name.strip() if isinstance(name, str) else name
+    """Validate and resolve explicit pipe name, CE_MCP_PIPE_NAME fallback, or default local pipe path."""
+    if name is not None and not isinstance(name, str):
+        raise ValueError(f"Invalid pipe name: expected string, got {type(name).__name__}")
+    resolved = name.strip() if isinstance(name, str) else ""
     if not resolved:
         resolved = (os.getenv("CE_MCP_PIPE_NAME") or "").strip() or DEFAULT_PIPE_NAME
-    return resolved if resolved[:9].lower() == "\\\\.\\pipe\\" else rf"\\.\pipe\{resolved}"
+    if resolved[:9].lower() == "\\\\.\\pipe\\":
+        prefix, short_name = resolved[:9], resolved[9:]
+    else:
+        prefix, short_name = "\\\\.\\pipe\\", resolved
+    if (
+        not short_name
+        or len(short_name) > MAX_PIPE_SHORT_NAME_LEN
+        or short_name in (".", "..")
+        or ".." in short_name
+        or not _PIPE_SHORT_NAME_RE.fullmatch(short_name)
+    ):
+        raise ValueError(
+            f"Invalid pipe name {resolved!r}: must be a local pipe name matching [A-Za-z0-9._-] "
+            f"(1..{MAX_PIPE_SHORT_NAME_LEN} chars, no path traversal or remote host)"
+        )
+    return f"{prefix}{short_name}"
 
 
 def decode_text_bytes(raw, encoding="auto"):
@@ -69,9 +105,113 @@ def decode_text_bytes(raw, encoding="auto"):
     raise UnicodeDecodeError("unknown", raw, 0, min(len(raw), 1), "Unable to decode file. Try passing encoding explicitly, e.g. 'utf-8' or 'gb18030'.")
 
 
-def read_text_file(path, max_bytes=None, encoding="auto"):
-    """Read and auto-decode a local text file within the configured size limit."""
-    p = path if isinstance(path, Path) else Path(path)
+def _is_unc_or_device_path(raw_path):
+    """Return True if raw_path looks like a UNC share or Windows device namespace path."""
+    return raw_path.strip().replace("/", "\\").startswith("\\\\")
+
+
+def _check_local_path(path):
+    raw = str(path)
+    if "\x00" in raw or _is_unc_or_device_path(raw):
+        raise ValueError("UNC, device paths, and NUL characters are not permitted")
+    if sys.platform == "win32":
+        if ":" in os.path.splitdrive(raw)[1]:
+            raise ValueError("Windows alternate data streams are not permitted")
+        is_reserved = getattr(os.path, "isreserved", None)
+        reserved = is_reserved(raw) if is_reserved else path.is_reserved()
+        if reserved:
+            raise ValueError("Reserved Windows file names are not permitted")
+        drive_type = win32file.GetDriveType(path.anchor)
+        if drive_type not in (win32con.DRIVE_FIXED, win32con.DRIVE_REMOVABLE, win32con.DRIVE_CDROM, win32con.DRIVE_RAMDISK):
+            raise PermissionError("Path must be on a local Windows drive")
+
+
+def _resolve_local_path(raw):
+    if "\x00" in raw or _is_unc_or_device_path(raw):
+        raise ValueError("UNC, device paths, and NUL characters are not permitted")
+    path = Path(raw).expanduser().absolute()
+    _check_local_path(path)
+    resolved = path.resolve()
+    _check_local_path(resolved)
+    return resolved
+
+
+def parse_allowed_roots(raw=None):
+    """Parse CE_MCP_ALLOWED_FILE_ROOTS (os.pathsep-delimited) into resolved local directory Paths."""
+    if raw is None:
+        raw = os.getenv("CE_MCP_ALLOWED_FILE_ROOTS") or ""
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        entries = [str(item).strip() for item in raw if str(item).strip()]
+    elif isinstance(raw, Path):
+        entries = [str(raw).strip()] if str(raw).strip() else []
+    elif isinstance(raw, str):
+        entries = [part.strip() for part in raw.split(os.pathsep) if part.strip()]
+    else:
+        raise ValueError(f"allowed_roots must be a string or sequence of paths, got {type(raw).__name__}")
+    return tuple(_resolve_local_path(entry) for entry in entries)
+
+
+def _path_is_within_root(target_path, root_path):
+    """Return True if resolved target_path is equal to or inside resolved root_path."""
+    t_norm = os.path.normcase(str(target_path))
+    r_norm = os.path.normcase(str(root_path))
+    try:
+        return os.path.commonpath([t_norm, r_norm]) == r_norm
+    except ValueError:
+        return False
+
+
+def _validate_local_file_path(path, roots, require_allowed_roots):
+    if isinstance(path, Path):
+        raw = str(path)
+    elif isinstance(path, str):
+        raw = path.strip()
+    else:
+        raise ValueError("file_path must be a non-empty string or Path")
+    if not raw:
+        raise ValueError("file_path must be a non-empty string")
+    if require_allowed_roots and not roots:
+        raise PermissionError(
+            "Local file access is disabled until CE_MCP_ALLOWED_FILE_ROOTS is configured "
+            "with one or more allowed local directories."
+        )
+    resolved = _resolve_local_path(raw)
+    _check_allowed_root(resolved, roots)
+    return resolved
+
+
+def _check_allowed_root(path, roots):
+    if roots and not any(_path_is_within_root(path, root) for root in roots):
+        raise PermissionError(f"Access denied: {path} is outside CE_MCP_ALLOWED_FILE_ROOTS")
+
+
+def validate_local_file_path(path, *, allowed_roots=None, require_allowed_roots=False):
+    """Validate a local file path and any configured root-directory limits."""
+    roots = parse_allowed_roots(allowed_roots) if allowed_roots is not None else ()
+    return _validate_local_file_path(path, roots, require_allowed_roots)
+
+
+def _opened_local_file_path(file, path):
+    if sys.platform != "win32":
+        return path
+    import msvcrt
+
+    handle = msvcrt.get_osfhandle(file.fileno())
+    if win32file.GetFileType(handle) != win32con.FILE_TYPE_DISK:
+        raise PermissionError("Opened file is not on a Windows disk")
+    resolved = win32file.GetFinalPathNameByHandle(handle, 0)
+    # This Win32 API returns local drive-letter paths with the extended-length prefix.
+    if not re.match(r"^\\\\\?\\[A-Za-z]:\\", resolved):
+        raise PermissionError("Opened file has no local Windows drive path")
+    final_path = Path(resolved[4:])
+    _check_local_path(final_path)
+    return final_path
+
+
+def read_text_file_with_path(path, max_bytes=None, encoding="auto", *, allowed_roots=None, require_allowed_roots=False):
+    """Return decoded text, encoding, and the verified opened file path."""
+    roots = parse_allowed_roots(allowed_roots) if allowed_roots is not None else ()
+    p = _validate_local_file_path(path, roots, require_allowed_roots)
     limit = MAX_LOCAL_FILE_BYTES if max_bytes is None else max(1, int(max_bytes))
     try:
         st = p.stat()
@@ -83,10 +223,53 @@ def read_text_file(path, max_bytes=None, encoding="auto"):
     if st.st_size > limit:
         raise ValueError(f"File too large: {st.st_size} bytes (limit {limit} bytes) for {p}")
     with p.open("rb") as f:
+        fd_stat = os.fstat(f.fileno())
+        if not stat.S_ISREG(fd_stat.st_mode):
+            raise IsADirectoryError(f"Path is not a regular file: {p}")
+        final_path = _opened_local_file_path(f, p)
+        _check_allowed_root(final_path, roots)
+        if fd_stat.st_size > limit:
+            raise ValueError(f"File too large: exceeded limit of {limit} bytes for {final_path}")
         raw = f.read(limit + 1)
     if len(raw) > limit:
-        raise ValueError(f"File too large: exceeded limit of {limit} bytes while reading {p}")
-    return decode_text_bytes(raw, encoding)
+        raise ValueError(f"File too large: exceeded limit of {limit} bytes while reading {final_path}")
+    text, used_encoding = decode_text_bytes(raw, encoding)
+    return text, used_encoding, final_path
+
+
+def read_text_file(path, max_bytes=None, encoding="auto", *, allowed_roots=None, require_allowed_roots=False):
+    """Read and auto-decode a local text file within size and optional root-directory limits."""
+    text, used_encoding, _ = read_text_file_with_path(
+        path, max_bytes, encoding, allowed_roots=allowed_roots, require_allowed_roots=require_allowed_roots,
+    )
+    return text, used_encoding
+
+
+def load_auth_token_from_file(path):
+    """Read a shared-secret auth token from a local file without exposing it in process argv."""
+    text, _ = read_text_file(path, max_bytes=MAX_AUTH_TOKEN_BYTES, encoding="utf-8")
+    token = text.strip()
+    if not token:
+        raise ValueError("Auth token file is empty")
+    if "\r" in token or "\n" in token or "\x00" in token:
+        raise ValueError("Auth token file must contain a single-line secret without NUL bytes")
+    return token
+
+
+def load_auth_token_from_stdin(stream=None):
+    """Read a shared-secret auth token from stdin (bounded to MAX_AUTH_TOKEN_BYTES)."""
+    src = sys.stdin if stream is None else stream
+    raw = src.read(MAX_AUTH_TOKEN_BYTES + 1)
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+    if len(raw) > MAX_AUTH_TOKEN_BYTES:
+        raise ValueError(f"Auth token from stdin exceeds {MAX_AUTH_TOKEN_BYTES} bytes")
+    token = raw.strip()
+    if not token:
+        raise ValueError("No auth token received on stdin")
+    if "\r" in token or "\n" in token or "\x00" in token:
+        raise ValueError("Auth token from stdin must be a single line without NUL bytes")
+    return token
 
 
 class PipeClient:
@@ -99,6 +282,75 @@ class PipeClient:
         self.auth_token = auth_token if auth_token is not None else (os.getenv("CE_MCP_AUTH_TOKEN") or None)
         self.handle = self.last_connect_error = self._io_event = self._overlapped = None
         self._next_request_id = 0
+
+    def __repr__(self):
+        return (
+            f"{type(self).__name__}(pipe_name={self.pipe_name!r}, "
+            f"connected={self.handle is not None}, auth_configured={bool(self.auth_token)})"
+        )
+
+    @staticmethod
+    def _get_pipe_server_pid(handle):
+        return win32pipe.GetNamedPipeServerProcessId(handle)
+
+    @staticmethod
+    def _get_process_user_sid(pid):
+        """Return the Windows user SID string for pid (or current process when pid is None)."""
+        import win32security
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        proc_handle = win32api.GetCurrentProcess() if pid is None else win32api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        try:
+            tok_handle = win32security.OpenProcessToken(proc_handle, win32con.TOKEN_QUERY)
+            try:
+                sid, _ = win32security.GetTokenInformation(tok_handle, win32security.TokenUser)
+                return win32security.ConvertSidToStringSid(sid)
+            finally:
+                win32api.CloseHandle(tok_handle)
+        finally:
+            if pid is not None:
+                win32api.CloseHandle(proc_handle)
+
+    def _verify_pipe_server_identity(self, handle):
+        """Verify the connected named-pipe server belongs to the expected PID / current Windows user."""
+        if sys.platform != "win32":
+            return True
+        expected_pid_raw = (os.getenv("CE_MCP_EXPECTED_SERVER_PID") or "").strip()
+        allow_cross_user = (os.getenv("CE_MCP_ALLOW_CROSS_USER_PIPE") or "").strip().lower() in ("1", "true", "yes")
+        if allow_cross_user and not expected_pid_raw:
+            self.last_connect_error = "CE_MCP_ALLOW_CROSS_USER_PIPE requires CE_MCP_EXPECTED_SERVER_PID"
+            return False
+        try:
+            server_pid = self._get_pipe_server_pid(handle)
+        except (AttributeError, OSError, TypeError, pywintypes.error) as exc:
+            self.last_connect_error = f"pipe server identity check failed: {exc}"
+            return False
+        if expected_pid_raw:
+            try:
+                expected_pid = int(expected_pid_raw)
+            except ValueError:
+                self.last_connect_error = f"invalid CE_MCP_EXPECTED_SERVER_PID: {expected_pid_raw!r}"
+                return False
+            if server_pid != expected_pid:
+                self.last_connect_error = f"pipe server PID mismatch (expected {expected_pid}, got {server_pid})"
+                return False
+        if not allow_cross_user:
+            try:
+                current_sid = self._get_process_user_sid(None)
+                server_sid = self._get_process_user_sid(server_pid)
+            except (ImportError, OSError, pywintypes.error) as exc:
+                self.last_connect_error = (
+                    f"pipe server owner verification failed for PID {server_pid} ({exc}); "
+                    "set CE_MCP_ALLOW_CROSS_USER_PIPE=1 only if Cheat Engine intentionally runs under another account"
+                )
+                return False
+            if not current_sid or server_sid != current_sid:
+                self.last_connect_error = (
+                    f"refused pipe server owned by a different Windows account (PID {server_pid}); "
+                    "set CE_MCP_ALLOW_CROSS_USER_PIPE=1 and CE_MCP_EXPECTED_SERVER_PID only if intentional"
+                )
+                return False
+        return True
 
     def _get_io_event(self):
         if self._io_event is None:
@@ -147,8 +399,11 @@ class PipeClient:
             try:
                 self.handle = win32file.CreateFile(
                     target, win32file.GENERIC_READ | win32file.GENERIC_WRITE,
-                    0, None, win32file.OPEN_EXISTING, win32con.FILE_FLAG_OVERLAPPED, None,
+                    0, None, win32file.OPEN_EXISTING, _PIPE_OPEN_FLAGS, None,
                 )
+                if not self._verify_pipe_server_identity(self.handle):
+                    self.close()
+                    return False
                 return True
             except pywintypes.error as exc:
                 now = time.monotonic()
@@ -353,35 +608,54 @@ def parse_args(argv=None):
     p.add_argument("--pipe", default=None, help="pipe name or full \\\\.\\pipe\\... path (fallback: CE_MCP_PIPE_NAME)")
     p.add_argument("--connect-wait-ms", type=int, default=3000)
     p.add_argument("--timeout-ms", type=int, default=DEFAULT_TIMEOUT_MS, help="request I/O timeout in ms (default: 15000, min: 1000)")
-    p.add_argument("--auth-token", default=None, help="optional shared-secret token (fallback: CE_MCP_AUTH_TOKEN)")
+    p.add_argument("--auth-token", dest="deprecated_auth_token", default=None, help=argparse.SUPPRESS)
+    auth_group = p.add_mutually_exclusive_group()
+    auth_group.add_argument("--auth-token-file", metavar="PATH", default=None, help="read shared-secret auth token from a local file (fallback: CE_MCP_AUTH_TOKEN)")
+    auth_group.add_argument("--auth-token-stdin", action="store_true", help="read shared-secret auth token from stdin (fallback: CE_MCP_AUTH_TOKEN)")
     p.add_argument("--ping", action="store_true", help="round-trip a ping")
     p.add_argument("--status", action="store_true", help="dump raw bridge status")
     p.add_argument("--summary", action="store_true", help="human-readable health summary")
     p.add_argument("--call", metavar="METHOD", help="invoke an arbitrary bridge method")
     p.add_argument("--params", default="{}", help="JSON params for --call")
     p.add_argument("--lua-file", metavar="PATH", help="run a local Lua file in CE")
-    p.add_argument("--repeat", type=int, default=1, help="repeat the action N times")
+    p.add_argument("--repeat", type=int, default=1, help=f"repeat the action N times (1..{MAX_REPEAT_COUNT})")
     args = p.parse_args(argv)
+    if args.deprecated_auth_token is not None:
+        p.error("--auth-token was removed to avoid exposing secrets in process command lines (CWE-214). Use CE_MCP_AUTH_TOKEN, --auth-token-file, or --auth-token-stdin instead.")
     args.timeout_ms = max(MIN_TIMEOUT_MS, args.timeout_ms)
+    args.repeat = max(1, min(MAX_REPEAT_COUNT, args.repeat))
     return args
 
 def main(argv=None):
     args = parse_args(argv)
     if not any((args.ping, args.status, args.summary, args.call, args.lua_file)):
         args.summary = True
-    pipe_name = normalize_pipe_name(args.pipe)
-    client = PipeClient(pipe_name, connect_wait_ms=args.connect_wait_ms, timeout_ms=args.timeout_ms, auth_token=args.auth_token)
+    auth_token = None
+    try:
+        if args.auth_token_file:
+            auth_token = load_auth_token_from_file(args.auth_token_file)
+        elif args.auth_token_stdin:
+            auth_token = load_auth_token_from_stdin()
+    except Exception as exc:
+        print(f"Failed to load auth token: {exc}", file=sys.stderr)
+        return 2
+    try:
+        pipe_name = normalize_pipe_name(args.pipe)
+    except ValueError as exc:
+        print(f"Invalid pipe name: {exc}", file=sys.stderr)
+        return 2
+    client = PipeClient(pipe_name, connect_wait_ms=args.connect_wait_ms, timeout_ms=args.timeout_ms, auth_token=auth_token)
     print(f"Connecting to {pipe_name} ...")
     try:
         connected = client.connect()
     except pywintypes.error as exc:
         connected, client.last_connect_error = False, str(exc)
     if not connected:
-        print(f"\nFAILED to connect: {client.last_connect_error or 'connection failed'}\n\nChecklist:\n  1. Is Cheat Engine running?\n  2. Was ce_mcp_bridge.lua executed (Table -> Show Cheat Table Lua Script -> Execute)?\n  3. Does the CE console show 'MCP Server Listening on: {pipe_name}'?\n  4. If you changed the pipe name, pass --pipe or set CE_MCP_PIPE_NAME with the same value.", file=sys.stderr)
+        print(f"\nFAILED to connect: {redact_secret(client.last_connect_error or 'connection failed', client.auth_token)}\n\nChecklist:\n  1. Is Cheat Engine running?\n  2. Was ce_mcp_bridge.lua executed (Table -> Show Cheat Table Lua Script -> Execute)?\n  3. Does the CE console show 'MCP Server Listening on: {pipe_name}'?\n  4. If you changed the pipe name, pass --pipe or set CE_MCP_PIPE_NAME with the same value.", file=sys.stderr)
         return 1
     print("Connected.")
     try:
-        for i in range(max(1, args.repeat)):
+        for i in range(args.repeat):
             if args.repeat > 1:
                 print(f"\n########## iteration {i + 1}/{args.repeat} ##########")
             if args.ping:
@@ -393,7 +667,8 @@ def main(argv=None):
             if args.status:
                 dump("status", client.call("status"))
             if args.lua_file:
-                code, enc = read_text_file(args.lua_file)
+                allowed_roots = parse_allowed_roots()
+                code, enc = read_text_file(args.lua_file, allowed_roots=allowed_roots or None)
                 print(f"\nLoaded {args.lua_file} ({len(code)} chars, {enc})")
                 dump("evaluate_lua", client.call("evaluate_lua", {"code": code, "serialize_result": False}))
             if args.call:
@@ -405,7 +680,7 @@ def main(argv=None):
                 dump(args.call, client.call(args.call, params))
         return 0
     except Exception as exc:
-        print(f"\nERROR: {exc}", file=sys.stderr)
+        print(f"\nERROR: {redact_secret(exc, client.auth_token)}", file=sys.stderr)
         return 1
     finally:
         client.close()

@@ -783,13 +783,14 @@ class BridgeEnv:
     def __init__(self, lua_mod, label: str):
         self.label = label
         self.rt = lua_mod.LuaRuntime()
+        self.rt.globals()["CE_MCP_AUTH_TOKEN"] = "property-suite-token"
         self.rt.execute(LUA_HARNESS_STUBS)
 
         src = BRIDGE_PATH.read_text(encoding="utf-8")
         idx = src.rindex("json.decode = decode") + len("json.decode = decode")
         src = src[:idx] + "\n_G.__PROP_JSON = json" + src[idx:]
         src = src.replace("\nStartMCPBridge(false)", "\n-- autostart disabled for property tests")
-        src += "\n_G.__PROP_TEST = { executeCommand = executeCommand, idleWatchdogTick = idleWatchdogTick }\n"
+        src += "\n_G.__PROP_TEST = { executeCommand = function(request) return (executeCommand(request)) end, idleWatchdogTick = idleWatchdogTick }\n"
 
         loader = self.rt.eval("load")
         chunk = loader(src, f"bridge_{label}")
@@ -802,7 +803,7 @@ class BridgeEnv:
         self.lua_json = self.rt.globals()["__PROP_JSON"]
         self._req_id = 0
 
-    def call_raw(self, method: str, params: dict | None = None, auth_token: str | None = None) -> str:
+    def call_raw(self, method: str, params: dict | None = None, auth_token: str | None = "property-suite-token") -> str:
         self._req_id += 1
         req: dict = {
             "jsonrpc": "2.0",
@@ -814,7 +815,7 @@ class BridgeEnv:
             req["auth_token"] = auth_token
         return self.execute(json.dumps(req, separators=(",", ":")))
 
-    def call_env(self, method: str, params: dict | None = None, auth_token: str | None = None) -> dict:
+    def call_env(self, method: str, params: dict | None = None, auth_token: str | None = "property-suite-token") -> dict:
         return json.loads(self.call_raw(method, params, auth_token=auth_token))
 
     def call(self, method: str, params: dict | None = None) -> dict:
@@ -824,7 +825,7 @@ class BridgeEnv:
 
     def reset_state(self):
         g = self.rt.globals()
-        g["CE_MCP_AUTH_TOKEN"] = None
+        g["CE_MCP_AUTH_TOKEN"] = "property-suite-token"
         g["CE_MCP_MAX_SCAN_RESPONSE_BYTES"] = None
         g["CE_MCP_SAVE_STALL_TIMEOUT_MS"] = None
         g["__PTICK"] = 1000
@@ -3534,13 +3535,13 @@ class LuaBridgePropertyMixin:
                         assert case["secret"] not in st, "Auth token leaked in status response!"
                 else:
                     assert env.get("error", {}).get("code") == -32001, env
-                g["CE_MCP_AUTH_TOKEN"] = None
+                g["CE_MCP_AUTH_TOKEN"] = "property-suite-token"
             elif k == "write_mem":
                 if case["sub"] == "null_hole":
                     self.env.rt.execute("_G.__wb_called = 0; _G.writeBytes = function() _G.__wb_called = _G.__wb_called + 1; return 99 end")
                     raw = (
                         '{"jsonrpc":"2.0","method":"write_memory",'
-                        '"params":{"address":"0x401000","bytes":' + case["raw_arr"] + '},"id":88}'
+                        '"params":{"address":"0x401000","bytes":' + case["raw_arr"] + '},"id":88,"auth_token":"property-suite-token"}'
                     )
                     res = json.loads(self.env.execute(raw))["result"]
                     assert res.get("success") is False and g["__wb_called"] == 0, (
@@ -3575,7 +3576,7 @@ class LuaBridgePropertyMixin:
                             items.append(str(o))
                     raw = (
                         '{"jsonrpc":"2.0","method":"read_pointer_chain",'
-                        '"params":{"base":"0x401000","offsets":[' + ",".join(items) + ']},"id":77}'
+                        '"params":{"base":"0x401000","offsets":[' + ",".join(items) + ']},"id":77,"auth_token":"property-suite-token"}'
                     )
                     res = json.loads(self.env.execute(raw))["result"]
                     assert res.get("success") is False, (case, res)
@@ -3987,7 +3988,8 @@ class TestPythonClientProperties(unittest.TestCase):
                         seen_targets.append(target)
                         return "FAKE_HANDLE"
 
-                    with patch.object(check_pipe.win32file, "CreateFile", side_effect=fake_create_file):
+                    with patch.object(check_pipe.win32file, "CreateFile", side_effect=fake_create_file), \
+                         patch.object(check_pipe.PipeClient, "_verify_pipe_server_identity", return_value=True):
                         c1 = check_pipe.PipeClient(raw)
                         assert c1.pipe_name == n2, (raw, c1.pipe_name, n2)
                         assert c1.connect(connect_wait_ms=100) is True
@@ -4109,7 +4111,8 @@ class TestPythonClientProperties(unittest.TestCase):
                      patch.object(server, "CE_CONNECT_RETRIES", 3), \
                      patch.object(server, "CE_PIPE_MISSING_GRACE_MS", 500), \
                      patch.object(server.win32file, "CreateFile", side_effect=cf), \
-                     patch.object(server.win32pipe, "WaitNamedPipe", side_effect=wnp):
+                     patch.object(server.win32pipe, "WaitNamedPipe", side_effect=wnp), \
+                     patch.object(c, "_verify_pipe_server_identity", return_value=True):
                     ok = c.connect()
                 assert ok is True and c.handle is fake_handle, (
                     f"P1: connect() failed on recreate gap after busy wait: {c.last_connect_error}"
