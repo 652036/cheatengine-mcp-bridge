@@ -1058,7 +1058,7 @@ class LuaBridgePropertyMixin:
         eval_lua = self.env.rt.eval
 
         def gen(rng: random.Random, idx: int):
-            kind = idx % 6
+            kind = idx % 7
             if kind == 0:
                 return {"kind": "empty", "items": []}
             if kind == 1:
@@ -1079,12 +1079,21 @@ class LuaBridgePropertyMixin:
                 for j in range(n_str):
                     d[f"k{j}"] = f"s{rng.randint(0, 99)}"
                 return {"kind": "mixed", "items": d}
-            # R2-1 & R2-4: empty-backing __pairs proxy table, re-entrant encode, and throw recovery
-            n_k = rng.randint(1, 5)
+            if kind == 5:
+                # R2-1 & R2-4: empty-backing __pairs proxy table, re-entrant encode, and throw recovery
+                n_k = rng.randint(1, 5)
+                return {
+                    "kind": "proxy_pairs",
+                    "items": {f"p{j}": rng.randint(-500, 500) for j in range(n_k)},
+                    "inner_val": rng.randint(1, 9999),
+                }
+            # Tagged dense array (json.array) + protected __metatable = true table
+            n = rng.randint(0, 24)
             return {
-                "kind": "proxy_pairs",
-                "items": {f"p{j}": rng.randint(-500, 500) for j in range(n_k)},
-                "inner_val": rng.randint(1, 9999),
+                "kind": "tagged_array_and_protected_mt",
+                "items": [rng.randint(0, 255) for _ in range(n)],
+                "k": f"k{rng.randint(0, 99)}",
+                "v": rng.randint(-500, 500),
             }
 
         def check(case):
@@ -1095,6 +1104,18 @@ class LuaBridgePropertyMixin:
                 expr = "{" + ",".join(str(x) for x in case["items"]) + "}"
                 out = json.loads(encode(eval_lua(expr)))
                 assert isinstance(out, list) and out == case["items"], (out, case["items"])
+            elif kind == "tagged_array_and_protected_mt":
+                expr = "{" + ",".join(str(x) for x in case["items"]) + "}"
+                out_arr, out_prot = self.env.rt.execute(f"""
+                    local J = _G.__PROP_JSON
+                    local arr = J.array({expr})
+                    local prot = setmetatable({{ [{json.dumps(case['k'])}] = {int(case['v'])} }}, {{ __metatable = true }})
+                    return J.encode(arr), J.encode(prot)
+                """)
+                parsed_arr = json.loads(out_arr)
+                assert isinstance(parsed_arr, list) and parsed_arr == case["items"], (parsed_arr, case["items"])
+                parsed_prot = json.loads(out_prot)
+                assert parsed_prot == {case["k"]: case["v"]}, (parsed_prot, case)
             elif kind == "proxy_pairs":
                 if not case["items"]:
                     raise ValueError("precondition")

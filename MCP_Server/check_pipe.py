@@ -512,7 +512,8 @@ class PipeClient:
                 out_view = memoryview(out)
                 out_view[:n] = target[:n]
             received += n
-        return bytes(out)
+        out_view.release()
+        return out
 
     def _read_exact(self, size, deadline=None, timeout_ms=None):
         return self._read(size, timeout_ms=timeout_ms, deadline=deadline)

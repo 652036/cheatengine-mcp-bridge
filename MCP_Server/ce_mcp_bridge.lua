@@ -576,6 +576,9 @@ do
     local SMALL_INT, SMALL_INT_C = {}, {}
     for i = 0, 255 do local s = ltostring(i); SMALL_INT[i] = s; SMALL_INT_C[i] = "," .. s end
     local KEY_CACHE, KEY_CACHE_C, keyCacheN = {}, {}, 0
+    local ARRAY_MT = {}
+    local RAW_MT = {}
+    local RAW_JSON = lsetmetatable({}, { __mode = "k" })
 
     local function encode_float(val)
         if val ~= val or val <= -lhuge or val >= lhuge then return "null" end
@@ -594,12 +597,20 @@ do
     local function encode_table(val, buf, bn, stack, depth)
         if depth > MAX_JSON_DEPTH then lerror("JSON nesting depth exceeded") end
         if stack[val] then lerror("circular reference") end
-        local hasMt = lgetmetatable(val) ~= nil
-        if (not hasMt) and lnext(val) == nil then bn = bn + 1; buf[bn] = "[]"; return bn end
-        stack[val] = true
-
+        local mt = lgetmetatable(val)
         local isArr, n = false, 0
-        if not hasMt then
+        if mt == RAW_MT then
+            local raw = RAW_JSON[val]
+            if raw then bn = bn + 1; buf[bn] = raw; return bn end
+            stack[val] = true
+        elseif mt == ARRAY_MT then
+            n = #val
+            if n == 0 then bn = bn + 1; buf[bn] = "[]"; return bn end
+            stack[val] = true
+            isArr = true
+        elseif mt == nil then
+            if lnext(val) == nil then bn = bn + 1; buf[bn] = "[]"; return bn end
+            stack[val] = true
             if val[1] ~= nil then
                 n = #val
                 local count = 0
@@ -611,6 +622,7 @@ do
                 if count ~= n then isArr = false end
             end
         else
+            stack[val] = true
             local count, maxIdx = 0, 0
             isArr = true
             for k in lpairs(val) do
@@ -705,6 +717,8 @@ do
         lerror("unexpected type '" .. tv .. "'")
     end
     json.encode = encode
+    json.array = function(t) return lsetmetatable(t, ARRAY_MT) end
+    json.raw = function(t, encoded) RAW_JSON[t] = encoded; return lsetmetatable(t, RAW_MT) end
 
     local function codepointToUtf8(n)
         if n < 0x80 then return lschar(n)
@@ -935,7 +949,7 @@ function commandHandlers.read_memory(params)
     if not bytes then return errResp("Failed to read at " .. toHex(addr)) end
     local n = #bytes
     local resp = { success = true, address = toHex(addr), size = n, data = formatBytesHex(bytes, 1, n) }
-    if params.include_bytes ~= false then resp.bytes = bytes end
+    if params.include_bytes ~= false then resp.bytes = json.array(bytes) end
     return resp
 end
 
@@ -1078,17 +1092,29 @@ do
     end
     function regUtil.hasWrite(r) return ((tonumber(r.Protect or 0) or 0) & 0xCC) ~= 0 end
     function regUtil.hasExec(r) return ((tonumber(r.Protect or 0) or 0) & 0xF0) ~= 0 end
-    function regUtil.needsMetadata(prot) return sfind(tostring(prot or ""), "[+-][WX]") ~= nil end
+    local protMaskCache, protMaskCount = {}, 0
+    local function getProtMask(prot)
+        if prot == nil or prot == "" then return 0 end
+        local m = protMaskCache[prot]
+        if m ~= nil then return m end
+        local p = tostring(prot)
+        m = (sfind(p, "%+R") and 1 or 0) | (sfind(p, "%+W") and 2 or 0) | (sfind(p, "%+X") and 4 or 0) | (sfind(p, "%-W") and 8 or 0) | (sfind(p, "%-X") and 16 or 0)
+        if protMaskCount >= 64 then protMaskCache, protMaskCount = {}, 0 end
+        protMaskCache[prot] = m; protMaskCount = protMaskCount + 1
+        return m
+    end
+    function regUtil.needsMetadata(prot) return (getProtMask(prot) & 30) ~= 0 end
     local function matchFlags(isR, isW, isX, prot)
-        local p = tostring(prot or "")
-        return not ((sfind(p, "%+R") and not isR) or (sfind(p, "%+W") and not isW) or (sfind(p, "%+X") and not isX) or (sfind(p, "%-W") and isW) or (sfind(p, "%-X") and isX))
+        local m = getProtMask(prot)
+        if m == 0 then return true end
+        return not (((m & 1) ~= 0 and not isR) or ((m & 2) ~= 0 and not isW) or ((m & 4) ~= 0 and not isX) or ((m & 8) ~= 0 and isW) or ((m & 16) ~= 0 and isX))
     end
     function regUtil.matchesProt(r, prot) return matchFlags(regUtil.isReadableCommitted(r), regUtil.hasWrite(r), regUtil.hasExec(r), prot) end
     function regUtil.tableMatchesProt(pt, prot) return type(pt) == "table" and matchFlags(pt.r, pt.w, pt.x, prot) end
     function regUtil.cacheModeForProt(prot)
-        local p = tostring(prot or "")
-        if sfind(p, "%+W") and not sfind(p, "%-W") then return "writable" end
-        if sfind(p, "%+X") and not sfind(p, "%-X") then return "executable" end
+        local m = getProtMask(prot)
+        if (m & 2) ~= 0 and (m & 8) == 0 then return "writable" end
+        if (m & 4) ~= 0 and (m & 16) == 0 then return "executable" end
         return "readable"
     end
     local function selectFromCache(mode)
@@ -1571,9 +1597,31 @@ do
             local found, winEnd = {}, window.start + window.size
             local maxReadEnd = (window.region_end and window.region_end > winEnd) and mmin(window.region_end, winEnd + 4) or winEnd
             local scanned, trunc, resumeAddr = scanPagedRange(window.start, window.size, 5, 4, maxReadEnd, remBudget, function(bytes, chunkAddr, maxStart)
+                if (funcAddr >= 0) == (chunkAddr >= 0) then
+                    local relBase = funcAddr - chunkAddr - 4
+                    local iLo = mmax(1, relBase - 0x7FFFFFFF)
+                    local iHi = mmin(maxStart, relBase + 0x80000000)
+                    if iLo > iHi then return false end
+                    for i = iLo, iHi do
+                        if bytes[i] == 0xE8 then
+                            local targetRel = relBase - i
+                            if bytes[i + 1] == (targetRel & 0xFF) then
+                                local rel = bytes[i + 1] | (bytes[i + 2] << 8) | (bytes[i + 3] << 16) | (bytes[i + 4] << 24)
+                                if rel >= 0x80000000 then rel = rel - 0x100000000 end
+                                if rel == targetRel then
+                                    local callAddr = chunkAddr + i - 1
+                                    local okD, disasm = pcall(disassemble, callAddr)
+                                    found[#found + 1] = { caller_address = toHex(callAddr), instruction = (okD and disasm) or "???" }
+                                    if #found >= remLimit then return true, callAddr + 1, true end
+                                end
+                            end
+                        end
+                    end
+                    return false
+                end
                 for i = 1, maxStart do
                     if bytes[i] == 0xE8 then
-                        local rel = bytes[i + 1] + bytes[i + 2] * 0x100 + bytes[i + 3] * 0x10000 + bytes[i + 4] * 0x1000000
+                        local rel = bytes[i + 1] | (bytes[i + 2] << 8) | (bytes[i + 3] << 16) | (bytes[i + 4] << 24)
                         if rel >= 0x80000000 then rel = rel - 0x100000000 end
                         local callAddr = chunkAddr + i - 1
                         if (callAddr + 5 + rel) == funcAddr then
@@ -1985,7 +2033,7 @@ do
             lastReadIdx = i
         end
         local nextOffset = lastReadIdx + 1
-        return { success = true, results = results, total = total, offset = offset, returned = #results, next_offset = nextOffset, truncated = truncatedByBudget or (nextOffset < total) }
+        return { success = true, results = json.array(results), total = total, offset = offset, returned = #results, next_offset = nextOffset, truncated = truncatedByBudget or (nextOffset < total) }
     end
 
     function commandHandlers.next_scan(params)
@@ -2708,9 +2756,10 @@ do
         return cap
     end
 
-    local function estimateMatchBytes(match)
+    local function encodeMatchWithSize(match)
         local ok, encoded = pcall(json.encode, match)
-        return (ok and type(encoded) == "string") and (#encoded + 2) or 256
+        if ok and type(encoded) == "string" then return #encoded + 2, encoded end
+        return 256, nil
     end
 
     local function buildOversizedMatchError(mode, mBytes, maxRespBytes, match, nextCursor, scannedEntries, validPointers, started)
@@ -2727,7 +2776,7 @@ do
         return { success = false, process_changed = true, error = "Target process changed during scan; partial results discarded" }
     end
 
-    local function lookupRttiCached(objAddr, vtableAddr, pid, stats, modRanges)
+    local function lookupRttiCached(objAddr, vtableAddr, pid, stats, modRanges, vtInModRange)
         local cache = serverState.rtti_cache
         if cache.pid ~= pid then cache.pid, cache.map, cache.count = pid, {}, 0 end
         local cmap = cache.map
@@ -2739,7 +2788,7 @@ do
                 stats.rtti_cache_hits = stats.rtti_cache_hits + 1; return nil
             end
         end
-        if vtableAddr ~= nil and modRanges and modRanges.count > 0 and not isAddressInModuleRanges(modRanges, vtableAddr) then return nil end
+        if (not vtInModRange) and vtableAddr ~= nil and modRanges and modRanges.count > 0 and not isAddressInModuleRanges(modRanges, vtableAddr) then return nil end
         stats.rtti_cache_misses = stats.rtti_cache_misses + 1
         local ok, name = pcall(getRTTIClassName, objAddr)
         local resolved = (ok and type(name) == "string" and name ~= "") and name or nil
@@ -2757,9 +2806,9 @@ do
         return resolved
     end
 
-    local function evaluateObjectCandidate(objAddr, is64, pid, spec, stats, modRanges, inlineBuf, inlineBase, inlineLen)
+    local function evaluateObjectCandidate(objAddr, is64, pid, spec, stats, modRanges, inlineBuf, inlineBase, inlineLen, preVt, vtInModRange)
         local filterBuf, filterBufBase, filterBufEnd = nil, 0, 0
-        if spec.filterBulkSpan then
+        if spec.filterBulkSpan and (preVt == nil or #spec.scalarFilters > 0) then
             local needStart, needEnd = objAddr + spec.filterMinOff, objAddr + spec.filterMaxEnd
             if inlineBuf and inlineBase and needStart >= inlineBase and needEnd <= (inlineBase + inlineLen) then
                 filterBuf, filterBufBase, filterBufEnd = inlineBuf, inlineBase, inlineBase + inlineLen
@@ -2770,8 +2819,8 @@ do
             end
         end
 
-        local vtableAddr = nil
-        if spec.needsVtable then
+        local vtableAddr = preVt
+        if spec.needsVtable and vtableAddr == nil then
             local tAddr = objAddr + spec.vtableOffset
             if filterBuf and tAddr >= filterBufBase and (tAddr + spec.ptrSize) <= filterBufEnd then
                 local p = (tAddr - filterBufBase) + 1
@@ -2796,7 +2845,7 @@ do
 
         local rttiName = nil
         if spec.includeRtti then
-            rttiName = lookupRttiCached(objAddr + spec.vtableOffset, vtableAddr, pid, stats, modRanges)
+            rttiName = lookupRttiCached(objAddr + spec.vtableOffset, vtableAddr, pid, stats, modRanges, vtInModRange)
             if spec.rttiExact and rttiName ~= spec.rttiExact then return nil end
             if spec.rttiContains then
                 if not rttiName then return nil end
@@ -2849,12 +2898,12 @@ do
     end
 
     local function acceptScanMatch(ms, match, curCursor, mode, maxRespBytes, limit, started)
-        local mBytes = estimateMatchBytes(match)
+        local mBytes, encoded = encodeMatchWithSize(match)
         if (ms.approxBytes + mBytes) > maxRespBytes then
             if #ms.matches == 0 then ms.oversizedErr = buildOversizedMatchError(mode, mBytes, maxRespBytes, match, curCursor, ms.scannedEntries, ms.validPointers, started); return "oversized" end
             ms.truncated, ms.responseSizeCapped = true, true; return "capped"
         end
-        ms.matches[#ms.matches + 1] = match; ms.approxBytes = ms.approxBytes + mBytes
+        ms.matches[#ms.matches + 1] = encoded and json.raw(match, encoded) or match; ms.approxBytes = ms.approxBytes + mBytes
         return (#ms.matches >= limit) and "limit" or "ok"
     end
 
@@ -3039,7 +3088,7 @@ do
 
         local done = (idx >= totalCount); if not done and idx >= endIdx then ms.truncated = true end
         return {
-            success = true, mode = mode, count = #ms.matches, matches = ms.matches, scanned_entries = ms.scannedEntries,
+            success = true, mode = mode, count = #ms.matches, matches = json.array(ms.matches), scanned_entries = ms.scannedEntries,
             unreadable_entries = unreadableEntries, valid_pointers = ms.validPointers, total_entries = totalCount,
             next_cursor = idx, done = done, truncated = ms.truncated, response_size_capped = ms.responseSizeCapped,
             rtti_cache_hits = stats.rtti_cache_hits, rtti_cache_misses = stats.rtti_cache_misses, elapsed_ms = tickDiffMs(getTickCount(), started),
@@ -3097,7 +3146,7 @@ do
 
         local done = (idx >= totalCount); if not done and idx >= endIdx then ms.truncated = true end
         return {
-            success = true, mode = mode, count = #ms.matches, matches = ms.matches, scanned_entries = ms.scannedEntries,
+            success = true, mode = mode, count = #ms.matches, matches = json.array(ms.matches), scanned_entries = ms.scannedEntries,
             valid_pointers = ms.validPointers, total_entries = totalCount, next_cursor = idx, done = done,
             truncated = ms.truncated, response_size_capped = ms.responseSizeCapped,
             rtti_cache_hits = stats.rtti_cache_hits, rtti_cache_misses = stats.rtti_cache_misses, elapsed_ms = tickDiffMs(getTickCount(), started),
@@ -3139,7 +3188,7 @@ do
         local evals, usedLiveProbe = 0, false
         local function scanMemorySpan(spanStart, spanSize)
             local off, resume, spanEnd, usePageChunk = 0, nil, spanStart + spanSize, false
-            local function checkCand(candAddr, rel, blockRel, buf, chunkAddr, bufLen)
+            local function checkCand(candAddr, rel, blockRel, buf, chunkAddr, bufLen, preVt, vtInModRange)
                 evals = evals + 1
                 if (evals & 63) == 0 then
                     local now = getTickCount()
@@ -3153,7 +3202,7 @@ do
                         if pidChanged then abortedByPid = true; return 2 end
                     end
                 end
-                local match = evaluateObjectCandidate(candAddr, is64, pid, spec, stats, modRanges, buf, chunkAddr, bufLen)
+                local match = evaluateObjectCandidate(candAddr, is64, pid, spec, stats, modRanges, buf, chunkAddr, bufLen, preVt, vtInModRange)
                 if not match then ms.validPointers = ms.validPointers + 1; return 0 end
                 local st = acceptScanMatch(ms, match, toHex(candAddr), "memory", maxRespBytes, limit, ctx.started)
                 if st == "oversized" then return 2 end
@@ -3191,12 +3240,12 @@ do
 
                         if useFast and fastKind == 1 and is64 then
                             -- Single-vtable 64-bit fast scan: 1 rare byte rejects 99.6% of candidates.
-                            local b0,b1,b2,b3,b4,b5,b6,b7 = singleVtBytes[0],singleVtBytes[1],singleVtBytes[2],singleVtBytes[3],singleVtBytes[4],singleVtBytes[5],singleVtBytes[6],singleVtBytes[7]
+                            local b0,b1,b2,b3,b4,b5,b6,b7,sVt = singleVtBytes[0],singleVtBytes[1],singleVtBytes[2],singleVtBytes[3],singleVtBytes[4],singleVtBytes[5],singleVtBytes[6],singleVtBytes[7],spec.singleVt
                             for rel = blockRel, blockEnd, alignment do
                                 if buf[rel + fastOff1] == fastByte then
                                     local p = rel + vtOff1
                                     if buf[p]==b0 and buf[p+1]==b1 and buf[p+2]==b2 and buf[p+3]==b3 and buf[p+4]==b4 and buf[p+5]==b5 and buf[p+6]==b6 and buf[p+7]==b7 then
-                                        local rc = checkCand(chunkAddr + rel, rel, blockRel, buf, chunkAddr, bufLen)
+                                        local rc = checkCand(chunkAddr + rel, rel, blockRel, buf, chunkAddr, bufLen, sVt, false)
                                         if rc == 2 then return nil elseif rc == 1 then hitBreak = true; break end
                                     end
                                 end
@@ -3211,32 +3260,40 @@ do
                                         local p = rel + vtOff1
                                         local vt = buf[p] | (buf[p+1] << 8) | (buf[p+2] << 16) | (buf[p+3] << 24) | (buf[p+4] << 32) | (b6 << 40)
                                         if vt >= modMinBase and vt < modMaxEnd and isAddressInModuleRanges(modRanges, vt) then
-                                            local rc = checkCand(chunkAddr + rel, rel, blockRel, buf, chunkAddr, bufLen)
+                                            local rc = checkCand(chunkAddr + rel, rel, blockRel, buf, chunkAddr, bufLen, vt, true)
                                             if rc == 2 then return nil elseif rc == 1 then hitBreak = true; break end
                                         end
                                     end
                                 end
                             end
                         elseif useFast and (fastKind == 1 or fastKind == 2 or fastKind == 4) then
+                            local checkVt = (spec.vtableSet ~= nil) and (spec.vtableOffset >= 0)
                             for rel = blockRel, blockEnd, alignment do
                                 local b = buf[rel + fastOff1]
                                 if (fastKind == 2 and fastByteMap[b]) or (fastKind ~= 2 and b == fastByte) then
-                                    if (not spec.vtableSet) or spec.vtableOffset < 0 or spec.vtableSet[decodePointerFromBuf(buf, rel + vtOff1, is64)] then
-                                        local rc = checkCand(chunkAddr + rel, rel, blockRel, buf, chunkAddr, bufLen)
+                                    local preVt = nil
+                                    if checkVt then
+                                        local vt = decodePointerFromBuf(buf, rel + vtOff1, is64)
+                                        if spec.vtableSet[vt] then preVt = vt else preVt = false end
+                                    end
+                                    if preVt ~= false then
+                                        local rc = checkCand(chunkAddr + rel, rel, blockRel, buf, chunkAddr, bufLen, preVt, false)
                                         if rc == 2 then return nil elseif rc == 1 then hitBreak = true; break end
                                     end
                                 end
                             end
                         else
+                            local hasModRanges = modRanges and modRanges.count > 0
                             for rel = blockRel, blockEnd, alignment do
-                                local skip = false
+                                local skip, preVt, vtInMod = false, nil, false
                                 if (spec.vtableSet or spec.needsRttiPredicate) and spec.vtableOffset >= 0 and (rel + spec.vtableOffset + ptrSize) <= bufLen then
                                     local vt = decodePointerFromBuf(buf, rel + vtOff1, is64)
                                     if spec.vtableSet and not spec.vtableSet[vt] then skip = true
-                                    elseif spec.needsRttiPredicate and (not isPlausibleUserPointer(vt, is64) or (modRanges and modRanges.count > 0 and not isAddressInModuleRanges(modRanges, vt))) then skip = true end
+                                    elseif spec.needsRttiPredicate and (not isPlausibleUserPointer(vt, is64) or (hasModRanges and not isAddressInModuleRanges(modRanges, vt))) then skip = true
+                                    else preVt, vtInMod = vt, (spec.needsRttiPredicate and hasModRanges) or false end
                                 end
                                 if not skip then
-                                    local rc = checkCand(chunkAddr + rel, rel, blockRel, buf, chunkAddr, bufLen)
+                                    local rc = checkCand(chunkAddr + rel, rel, blockRel, buf, chunkAddr, bufLen, preVt, vtInMod)
                                     if rc == 2 then return nil elseif rc == 1 then hitBreak = true; break end
                                 end
                             end
@@ -3352,7 +3409,7 @@ do
         end
 
         return {
-            success = true, mode = "memory", count = #ms.matches, matches = ms.matches, scanned_entries = ms.scannedEntries,
+            success = true, mode = "memory", count = #ms.matches, matches = json.array(ms.matches), scanned_entries = ms.scannedEntries,
             scanned_bytes = scannedBytes, unreadable_bytes = unreadableBytes, windows_scanned = windowsScanned,
             valid_pointers = ms.validPointers, next_cursor = toHex(nextAddr), done = done, truncated = ms.truncated,
             response_size_capped = ms.responseSizeCapped, rtti_cache_hits = stats.rtti_cache_hits,
