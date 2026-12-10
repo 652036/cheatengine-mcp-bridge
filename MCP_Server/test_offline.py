@@ -138,6 +138,44 @@ def test_json():
     check("address parses exactly", decoded["value"] == 140694538166272, decoded)
     check("stays an int", isinstance(decoded["value"], int), type(decoded["value"]))
 
+    section("[json] private ARRAY_MT (json.array) and RAW_MT (json.raw) sentinels")
+    rt.globals()["_test_json"] = lua_json
+    check("json.array empty encodes as []",
+          rt.eval('_test_json.encode(_test_json.array({}))') == "[]")
+    check("json.array small encodes as array",
+          rt.eval('_test_json.encode(_test_json.array({10, 20, 30}))') == "[10,20,30]")
+    nested_out = json.loads(rt.eval(
+        '_test_json.encode(_test_json.array({_test_json.array({1, 2}), {a = 3}, _test_json.array({})}))'
+    ))
+    check("json.array nested round-trips", nested_out == [[1, 2], {"a": 3}, []], nested_out)
+    big_json = rt.execute("""
+        local b = {}
+        for i = 1, 65536 do b[i] = (i - 1) & 0xFF end
+        return _test_json.encode(_test_json.array(b))
+    """)
+    big_decoded = json.loads(big_json)
+    check("json.array 65536-byte length", len(big_decoded) == 65536, len(big_decoded))
+    check("json.array 65536-byte contents",
+          big_decoded[0] == 0 and big_decoded[255] == 255 and big_decoded[65535] == 255,
+          (big_decoded[0], big_decoded[255], big_decoded[-1]))
+    circ_ok, circ_err = rt.execute("""
+        local a = _test_json.array({})
+        a[1] = a
+        return pcall(_test_json.encode, a)
+    """)
+    check("json.array circular reference raises",
+          (not circ_ok) and ("circular reference" in str(circ_err)), (circ_ok, circ_err))
+    raw_out, raw_addr = rt.execute("""
+        local m = { address = "0x401000", index = 7 }
+        local enc = _test_json.encode(m)
+        _test_json.raw(m, enc)
+        return _test_json.encode({ matches = _test_json.array({ m }) }), m.address
+    """)
+    raw_parsed = json.loads(raw_out)
+    check("json.raw emits pre-encoded JSON and keeps Lua fields",
+          raw_parsed == {"matches": [{"address": "0x401000", "index": 7}]} and raw_addr == "0x401000",
+          (raw_parsed, raw_addr))
+
 
 # ===========================================================================
 # Part 2: the dispatcher, against a stubbed Cheat Engine

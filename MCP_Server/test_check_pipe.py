@@ -546,6 +546,32 @@ class FileAndSummaryTests(unittest.TestCase):
         self.assertIn("debugger started      : True", out)
         self.assertIn("completed breakpoints : 2", out)
 
+    def test_multichunk_read_returns_bytearray_without_extra_copy(self):
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"pad": "x" * 100000}}).encode("utf-8")
+        frame = struct.pack("<I", len(payload)) + payload
+        pos = [0]
+
+        def fake_readfile(_handle, target, _ov):
+            step = min(len(target), 32768, len(frame) - pos[0])
+            target[:step] = frame[pos[0] : pos[0] + step]
+            pos[0] += step
+            self._last_n = step
+
+        client = check_pipe.PipeClient()
+        client.handle = object()
+        with patch.object(check_pipe.win32file, "ReadFile", side_effect=fake_readfile), \
+             patch.object(check_pipe.win32event, "CreateEvent", return_value=object()), \
+             patch.object(check_pipe.win32event, "ResetEvent"), \
+             patch.object(check_pipe.win32event, "WaitForSingleObject", return_value=check_pipe.win32con.WAIT_OBJECT_0), \
+             patch.object(check_pipe.win32file, "GetOverlappedResult", side_effect=lambda *_: self._last_n):
+            hdr = client._read(4, timeout_ms=5000)
+            self.assertEqual(struct.unpack("<I", hdr)[0], len(payload))
+            body = client._read(len(payload), timeout_ms=5000)
+            self.assertIsInstance(body, bytearray)
+            self.assertEqual(body, payload)
+            decoded = json.loads(body.decode("utf-8", errors="replace"))
+            self.assertEqual(decoded["result"]["pad"], "x" * 100000)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
