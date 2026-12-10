@@ -16,7 +16,7 @@ A hardened, high-throughput **Model Context Protocol (MCP)** server and Cheat En
 
 - **Non-blocking MCP event loop & safe Win32 overlapped I/O**: Every tool runs blocking named-pipe I/O off FastMCP's event loop, reuses a single Win32 event handle, shares one monotonic request deadline across queue/connect/read/write/retries, cancels and drains pending overlapped I/O before releasing buffers, and never replays ambiguous side-effecting writes.
 - **No multi-session pipe lockouts**: Cheat Engine serves one pipe client at a time. The Python client automatically releases idle pipe handles (`CE_MCP_IDLE_DISCONNECT_MS`, default 3 s) and transparently reconnects with a `CreateFile`-first retry loop; the Lua bridge enforces a 60 s idle watchdog as a server-side safety net.
-- **Shared-host authentication & pipe identity controls (`CE_MCP_AUTH_TOKEN`)**: Optional constant-time shared-secret token verification across the Lua dispatcher, `mcp_cheatengine.py`, and `check_pipe.py` (via environment variable, `--auth-token-file`, or `--auth-token-stdin`—never plaintext CLI args), plus Win32 `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` anti-impersonation flags and same-user pipe server SID verification.
+- **Shared-host authentication & pipe identity controls (`CE_MCP_AUTH_TOKEN`)**: The Lua dispatcher requires a shared secret. The Python clients verify the same-user pipe server SID and use Win32 `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` to prevent client token impersonation.
 - **Hot-reloadable Lua dispatcher**: Re-executing `ce_mcp_bridge.lua` updates handlers in place without stopping an active pipe worker or deadlocking Cheat Engine.
 - **Safe bounded hardware breakpoints**: Refuses implicit debugger auto-start from synchronous pipe dispatch, verifies native install/remove state against CE's breakpoint list, defaults to `one_shot=True` + `max_triggers=256`, supports register/memory pre-capture conditions, and captures stack frames via single bulk reads while preserving `[RSP + i*ptrSize]` offsets.
 - **Large x64 process & multi-million-object scanning (`scan_objects`, async `MemScan`)**: Built for full-heap and multi-million-object workloads (e.g. Unreal `FUObjectArray`/`GObjects`, strided pointer/inline arrays, huge `FoundList` filtering, and full-heap vtable/RTTI/field scans) using bulk 128–256 KB reads, cached `vtable -> RTTI` resolution + module-range pre-filtering, throttled UI message pumping (~25 ms), strict `time_budget_ms` + `next_cursor` pagination, native multi-threaded async `MemScan` (`start_mem_scan`/`poll_mem_scan`/`cancel_mem_scan`) with `auto_init_limit` freeze guards, and a coroutine-isolated `evaluate_lua` watchdog that aborts runaway loops without freezing Cheat Engine.
@@ -71,15 +71,15 @@ pip install "mcp>=1.2.0,<2.0" pywin32
 
 ### 1. Start the Bridge in Cheat Engine
 
-1. Open Cheat Engine and attach to your target process.
-2. Open **File → Execute Script** (or **Table → Show Cheat Table Lua Script**), load `MCP_Server/ce_mcp_bridge.lua`, and execute it.
+1. Choose a unique random, single-line shared secret. Set the process environment variable `CE_MCP_AUTH_TOKEN` for Cheat Engine before starting it. Alternatively, set the Lua global of the same name in the CE console before loading the bridge.
+2. Open Cheat Engine and attach to your target process. Open **File → Execute Script** (or **Table → Show Cheat Table Lua Script**), load `MCP_Server/ce_mcp_bridge.lua`, and execute it.
 3. Confirm the Lua console prints:
 
 ```text
 [MCP v11.7.0] MCP Server Listening on: CE_MCP_Bridge_v99
 ```
 
-Re-running `ce_mcp_bridge.lua` hot-swaps command handlers in place while preserving the running pipe worker.
+Re-running `ce_mcp_bridge.lua` hot-swaps command handlers when the running pipe worker uses the same transport version. When upgrading from an older bridge, configure the token first and restart Cheat Engine once to replace the active worker.
 
 ### 2. Configure Your MCP Client
 
@@ -96,7 +96,7 @@ Add an entry to your IDE / agent MCP config (e.g. `mcp_config.json`):
 }
 ```
 
-Restart your IDE or MCP host, then call `ping` or `status` to verify connectivity.
+Set the matching `CE_MCP_AUTH_TOKEN` in the environment passed to the MCP server. Restart your IDE or MCP host, then call `ping` or `status` to verify connectivity.
 
 ### 3. Verify Directly with `check_pipe.py`
 
@@ -119,10 +119,10 @@ python MCP_Server/check_pipe.py --call read_integer --params "{\"address\":\"gam
 |---|---|---|
 | `CE_MCP_PIPE_NAME` | `CE_MCP_Bridge_v99` | Local pipe name (`[A-Za-z0-9._-]`, 1–247 chars, no traversal/remote host) or full `\\.\pipe\...` path (also via `--pipe`) |
 | `CE_MCP_SERVER_NAME` | `cheatengine` | FastMCP server name exposed to the MCP host |
-| `CE_MCP_AUTH_TOKEN` | *(unset)* | Optional shared-secret token attached to every pipe request (prefer env var, `--auth-token-file`, or `--auth-token-stdin`) |
+| `CE_MCP_AUTH_TOKEN` | *(unset)* | Required matching shared secret, attached to every pipe request. The diagnostic CLI also accepts `--auth-token-file` and `--auth-token-stdin`. |
 | `CE_MCP_ALLOWED_FILE_ROOTS` | *(unset)* | `os.pathsep`-delimited (`;` on Windows) list of allowed local directories for `evaluate_lua_file`, `auto_assemble_file`, and optionally `check_pipe.py --lua-file` (required for MCP file tools) |
 | `CE_MCP_EXPECTED_SERVER_PID` | *(unset)* | Optional expected Cheat Engine process ID verified on the connected named pipe before sending requests |
-| `CE_MCP_ALLOW_CROSS_USER_PIPE` | `0` | Set to `1` only if Cheat Engine intentionally runs under a different Windows account than the Python client |
+| `CE_MCP_ALLOW_CROSS_USER_PIPE` | `0` | Set to `1` with `CE_MCP_EXPECTED_SERVER_PID` if Cheat Engine runs under a different Windows account than the Python client |
 | `CE_MCP_TIMEOUT_MS` | `120000` | Total monotonic budget (ms) shared by queue, connect, I/O, and safe retries |
 | `CE_MCP_BREAKPOINT_TIMEOUT_MS` | `10000` | Total request budget (ms) for breakpoint install calls (never retried) |
 | `CE_MCP_LOCK_TIMEOUT_MS` | `15000` | Max time (ms) a concurrent request waits for the serialized pipe lock |
@@ -146,13 +146,13 @@ CE_MCP_AUTH_TOKEN = "replace-with-a-secret"  -- require matching auth_token on e
 
 ### Security & Local Pipe Trust Boundary
 
-Cheat Engine's built-in `createPipe()` creates a Windows Named Pipe without a per-user ACL, meaning other local accounts on a shared Windows machine can connect to the pipe and execute Lua inside Cheat Engine, or squat on the pipe name if CE is not running.
+Cheat Engine's built-in `createPipe()` uses a default Windows pipe security descriptor. The bridge requires authentication before dispatch. Authenticated callers have the Lua and debugger permissions of the Cheat Engine process.
 
-- **Authentication without command-line secret exposure (CWE-214)**: On any shared or multi-user machine, set `CE_MCP_AUTH_TOKEN` on **both** Cheat Engine and your MCP client, or supply it to `check_pipe.py` via `$env:CE_MCP_AUTH_TOKEN`, `--auth-token-file C:\path\to\token.txt` (restrict file ACLs to your user), or `--auth-token-stdin`. **Do not pass secrets on the command line** (`--auth-token` has been removed because process arguments are visible to other local accounts via WMI / Task Manager). Requests missing a valid token are rejected with JSON-RPC error `-32001` (`Unauthorized`), the Lua pipe worker immediately disconnects the unauthorized client, and `status` reports `auth_required` / `auth_configured` without exposing the secret.
-- **Anti-impersonation & server identity verification**: `check_pipe.py` and `mcp_cheatengine.py` open the named pipe with `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` to prevent a rogue pipe server from impersonating the client's Windows token, and verify that the pipe server process belongs to the same Windows user SID (and optional `CE_MCP_EXPECTED_SERVER_PID`) before transmitting any auth token or command. If you intentionally run Cheat Engine under a different account, opt in explicitly with `CE_MCP_ALLOW_CROSS_USER_PIPE=1`.
+- Configure `CE_MCP_AUTH_TOKEN` for Cheat Engine and your MCP client before updating. The Lua bridge requires a non-empty token before startup. Requests missing the matching token receive JSON-RPC error `-32001`, and the worker disconnects those clients. Use `CE_MCP_AUTH_TOKEN`, `--auth-token-file` (restricted to your account), or `--auth-token-stdin` with `check_pipe.py` to keep the secret out of process arguments.
+- The Python clients open the pipe with `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` to protect the client's Windows token. Before sending any request or secret, they verify that the pipe server runs under the same Windows account and matches `CE_MCP_EXPECTED_SERVER_PID` if configured. For an intentional cross-account setup, set both `CE_MCP_ALLOW_CROSS_USER_PIPE=1` and the expected Cheat Engine PID.
 - **Pipe name validation**: Pipe names are strictly validated at the boundary (`[A-Za-z0-9._-]`, 1–247 chars, no `..`, slashes, or remote UNC hosts) on both Python and Lua sides.
-- **Local file root restriction (migration note)**: `evaluate_lua_file` and `auto_assemble_file` now fail closed unless `CE_MCP_ALLOWED_FILE_ROOTS` is configured to one or more local directories (separated by `;` on Windows, e.g. `CE_MCP_ALLOWED_FILE_ROOTS=C:\ce_scripts;D:\re_tools`). UNC paths, Windows device paths, and symlink escapes outside allowed roots are rejected.
-- **Bounded request parsing**: Incoming JSON nesting depth is capped at 64 levels, request frames default to 32 MB (`CE_MCP_MAX_REQUEST_BYTES`), and pointer chains (`<= 64`), breakpoint stack capture (`<= 256`), `write_string` (`<= 65536` bytes), and repeated malformed frames are bounded.
+- Set `CE_MCP_ALLOWED_FILE_ROOTS` to one or more local directories separated by `;` for `evaluate_lua_file` and `auto_assemble_file`. Both apply the directory policy to the Windows file handle before reading bytes. The policy rejects network locations, device paths, and alternate data streams. Choose directories controlled by the bridge operator.
+- JSON nesting permits up to 64 levels, request frames default to 32 MB (`CE_MCP_MAX_REQUEST_BYTES`), pointer chains and breakpoint stack capture permit up to 64 entries, and `write_string` permits up to 65,536 bytes. Breakpoint conditions and scan filter/extract lists permit up to 32 entries each. Breakpoint membership tests permit up to 256 values, and scan membership tests and vtable lists permit up to 4,096 values each.
 
 ---
 
@@ -189,7 +189,7 @@ See [AI_Context/MCP_Bridge_Command_Reference.md](AI_Context/MCP_Bridge_Command_R
 
 ### Safe Bounded Hardware Breakpoints
 - Start the debugger directly in Cheat Engine first (e.g. `debugProcess()` in CE's Lua console) and confirm `status.debugger_started == true`. Breakpoint tools intentionally refuse installation when the debugger is not running to avoid freezing CE's main thread during native attach dialogs.
-- `set_breakpoint` and `set_data_breakpoint` default to `one_shot=True` and `max_triggers=256`, and support ANDed `register` / `memory` conditions (`eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in`, `mask_eq`) evaluated before register or stack capture:
+- `set_breakpoint` and `set_data_breakpoint` default to `one_shot=True` and `max_triggers=256`, and support ANDed `register` / `memory` conditions (`eq`, `ne`, `lt`, `le`, `gt`, `ge`, `in`, `mask_eq`) evaluated before register or stack capture. For repeated breakpoints, `max_hits=0` disables hit-based retirement and `max_triggers=0` disables trigger-based retirement. The buffered hit history remains capped.
 
 ```json
 {

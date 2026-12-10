@@ -146,7 +146,7 @@ CE_CONNECT_RETRIES = max(1, _read_int_env("CE_MCP_CONNECT_RETRIES", 3))
 CE_CONNECT_RETRY_DELAY_MS = max(0, _read_int_env("CE_MCP_CONNECT_RETRY_DELAY_MS", 250))
 MAX_SCAN_BUDGET = min(max(1, _read_int_env("CE_MCP_MAX_SCAN_BUDGET", 200000)), 200000)
 MAX_REQUEST_BYTES, MAX_WRITE_MEMORY_BYTES, MAX_WRITE_STRING_BYTES = _pipe.MAX_REQUEST_BYTES, 65536, 65536
-MAX_POINTER_CHAIN_DEPTH, MAX_BP_STACK_DEPTH, MAX_BP_CONDITIONS = 64, 256, 32
+MAX_POINTER_CHAIN_DEPTH, MAX_BP_STACK_DEPTH, MAX_BP_CONDITIONS = 64, 64, 32
 MAX_RESPONSE_BYTES = max(1024 * 1024, _read_int_env("CE_MCP_MAX_RESPONSE_BYTES", 64 * 1024 * 1024))
 MAX_LOCAL_FILE_BYTES = max(1024 * 1024, _read_int_env("CE_MCP_MAX_LOCAL_FILE_BYTES", 16 * 1024 * 1024))
 CE_IDLE_DISCONNECT_MS = _read_int_env("CE_MCP_IDLE_DISCONNECT_MS", 3000)
@@ -243,11 +243,10 @@ def _get_allowed_file_roots() -> tuple[Path, ...]:
 
 
 def _read_text_file_robust(file_path: str, encoding: str = "auto", *, allowed_roots=None, require_allowed_roots: bool = False) -> tuple[str, str, str]:
-    roots = _get_allowed_file_roots() if allowed_roots is None else _pipe.parse_allowed_roots(allowed_roots)
-    resolved = _pipe.validate_local_file_path(file_path, allowed_roots=roots or None, require_allowed_roots=require_allowed_roots)
-    text, used_encoding = _pipe.read_text_file(
-        resolved, max_bytes=MAX_LOCAL_FILE_BYTES, encoding=encoding,
-        allowed_roots=roots or None, require_allowed_roots=require_allowed_roots,
+    roots = os.getenv("CE_MCP_ALLOWED_FILE_ROOTS", "") if allowed_roots is None else allowed_roots
+    text, used_encoding, resolved = _pipe.read_text_file_with_path(
+        file_path, max_bytes=MAX_LOCAL_FILE_BYTES, encoding=encoding,
+        allowed_roots=roots, require_allowed_roots=require_allowed_roots,
     )
     return text, used_encoding, str(resolved)
 
@@ -524,19 +523,34 @@ def _window_scan(method: str, base: dict, limit: int, max_limit: int, start_addr
     return format_result(ce_client.send_command(method, base, timeout_ms=_clamp_int(timeout_ms, 1000, 60000), max_retries=1))
 
 def _bp_call(method: str, address: str, id: str | None, capture_registers: bool, capture_stack: bool, stack_depth: int, one_shot: bool, max_hits: int | None, max_triggers: int, conditions: list[dict] | None, **extra) -> str:
-    cond_list = list(conditions) if conditions else []
-    if len(cond_list) > MAX_BP_CONDITIONS:
-        raise ValueError(f"conditions length {len(cond_list)} exceeds maximum of {MAX_BP_CONDITIONS}")
+    _check_list_limit("conditions", conditions, MAX_BP_CONDITIONS)
+    _check_membership_limits("conditions", conditions, 256)
     params = {
         "address": address, "id": id, **extra,
         "capture_registers": bool(capture_registers), "capture_stack": bool(capture_stack),
-        "stack_depth": _clamp_int(stack_depth, 0, MAX_BP_STACK_DEPTH),
-        "one_shot": bool(one_shot), "max_triggers": _clamp_int(max_triggers, 1, 10000),
-        "conditions": cond_list,
+        "stack_depth": _clamp_int(stack_depth, 1, MAX_BP_STACK_DEPTH),
+        "one_shot": bool(one_shot), "max_triggers": _clamp_int(max_triggers, 0, 10000),
+        "conditions": conditions or [],
     }
     if max_hits is not None:
-        params["max_hits"] = _clamp_int(max_hits, 1, 500)
+        params["max_hits"] = _clamp_int(max_hits, 0, 500)
     return format_result(ce_client.send_command(method, params, timeout_ms=CE_BREAKPOINT_TIMEOUT_MS, max_retries=1))
+
+
+def _check_list_limit(name: str, values, limit: int) -> None:
+    if values is not None and len(values) > limit:
+        raise ValueError(f"{name} length {len(values)} exceeds maximum of {limit}")
+
+
+def _check_membership_limits(name: str, entries: list[dict] | None, limit: int) -> None:
+    for index, entry in enumerate(entries or []):
+        operator = entry.get("op", entry.get("operator"))
+        if isinstance(operator, str) and operator.lower() == "in":
+            values = entry.get("values")
+            if not isinstance(values, (list, tuple)):
+                raise ValueError(f"{name}[{index}].values must be an array")
+            _check_list_limit(f"{name}[{index}].values", values, limit)
+
 
 def _eval_lua_cmd(code: str, structured: bool, time_budget_ms: int):
     budget = _clamp_int(time_budget_ms, 0, 300000)
@@ -600,6 +614,11 @@ def scan_objects(
     "op": "eq|ne|lt|le|gt|ge|between|in|mask_eq|contains|prefix|valid_ptr", "value": ..., "value2": ..., "values": [...], "mask": ...}.
     Extract: {"name": "hp", "offset": 0x10, "type": "float"}."""
     valid_align = _validate_alignment(alignment, allow_none=True)
+    _check_list_limit("addresses", addresses, 10000)
+    _check_list_limit("vtable_values", vtable_values, 4096)
+    _check_list_limit("filters", filters, 32)
+    _check_list_limit("extract", extract, 32)
+    _check_membership_limits("filters", filters, 4096)
     params: dict = {
         "mode": mode, "chunk_elements": _clamp_int(chunk_elements, 1, 1048576), "pointer_offset": _clamp_int(pointer_offset, 0, 65536),
         "base_offset": _clamp_int(base_offset, -16777216, 16777216), "max_windows": _clamp_int(max_windows, 1, 256),
@@ -669,12 +688,12 @@ def auto_assemble(script: str = "", id: str = "last", disable: bool = False) -> 
 @threaded_tool()
 def evaluate_lua_file(file_path: str, encoding: str = "auto", structured: bool = False, time_budget_ms: int = 30000) -> str:
     """Load Lua code from a local file inside CE_MCP_ALLOWED_FILE_ROOTS and execute it in Cheat Engine with an anti-freeze watchdog."""
-    code, used_encoding, resolved_path = _read_text_file_robust(file_path, encoding, allowed_roots=_get_allowed_file_roots(), require_allowed_roots=True)
+    code, used_encoding, resolved_path = _read_text_file_robust(file_path, encoding, require_allowed_roots=True)
     return format_result(_attach_source_metadata(_eval_lua_cmd(code, structured, time_budget_ms), resolved_path, used_encoding, len(code)))
 @threaded_tool()
 def auto_assemble_file(file_path: str, encoding: str = "auto", id: str = "last") -> str:
     """Load an AutoAssembler script from a local file inside CE_MCP_ALLOWED_FILE_ROOTS and execute it."""
-    script, used_encoding, resolved_path = _read_text_file_robust(file_path, encoding, allowed_roots=_get_allowed_file_roots(), require_allowed_roots=True)
+    script, used_encoding, resolved_path = _read_text_file_robust(file_path, encoding, require_allowed_roots=True)
     result = ce_client.send_command("auto_assemble", {"script": script, "id": id, "disable": False})
     return format_result(_attach_source_metadata(result, resolved_path, used_encoding, len(script)))
 @threaded_tool()

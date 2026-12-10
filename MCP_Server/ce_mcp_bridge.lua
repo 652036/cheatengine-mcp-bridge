@@ -20,21 +20,22 @@ end
 
 local PIPE_NAME = validatePipeName((_G.CE_MCP_PIPE_NAME ~= nil) and _G.CE_MCP_PIPE_NAME or "CE_MCP_Bridge_v99")
 local VERSION = "11.7.0"
-local TRANSPORT_VERSION = 1
+local TRANSPORT_VERSION = 2
 local MAX_SCAN_BUDGET = 200000
 local MAX_BP_HITS = 500
 local MAX_BP_RESULTS = 100
-local MAX_BP_STACK_DEPTH = 256
+local MAX_BP_STACK_DEPTH = 64
 local MAX_POINTER_CHAIN_DEPTH = 64
 local MAX_WRITE_STRING_BYTES = 65536
-local MAX_JSON_DEPTH = 64
 local MAX_CONSECUTIVE_BAD_REQUESTS = 5
 local MAX_REQUEST_BYTES = mmin(100 * 1024 * 1024, mmax(65536, mfloor(tonumber(_G.CE_MCP_MAX_REQUEST_BYTES) or (32 * 1024 * 1024))))
 local IDLE_KICK_MS = tonumber(_G.CE_MCP_IDLE_KICK_MS) or 60000
 
 local function getAuthToken()
     local tok = rawget(_G, "CE_MCP_AUTH_TOKEN")
-    return (type(tok) == "string" and tok ~= "") and tok or nil
+    if tok == nil then tok = os.getenv("CE_MCP_AUTH_TOKEN") end
+    if type(tok) ~= "string" or #tok > 4096 or not smatch(tok, "%S") or sfind(tok, "[%z\r\n]") then return nil end
+    return tok
 end
 
 local function tokensEqual(a, b)
@@ -123,6 +124,16 @@ local function clampInt(v, def, lo, hi)
     if lo and n < lo then n = lo end
     if hi and n > hi then n = hi end
     return n
+end
+
+local function boundedArrayLength(values, name, limit)
+    if type(values) ~= "table" then return nil, name .. " must be an array" end
+    local mt = getmetatable(values)
+    local count = (mt and mt.__json_array_len) or #values
+    if count > limit then return nil, name .. " exceeds maximum of " .. limit end
+    if mt and mt.__json_array_len then return nil, name .. " must not contain null entries" end
+    if count == 0 and next(values) ~= nil then return nil, name .. " must be an array" end
+    return count
 end
 
 local function pumpUiNow(expectedPid)
@@ -2230,8 +2241,9 @@ do
     local function normalizeBreakpointConditions(rawConditions)
         if rawConditions == nil then return {} end
         if type(rawConditions) ~= "table" then return nil, "conditions must be an array" end
-        if rawConditions.kind ~= nil then rawConditions = { rawConditions }
-        elseif next(rawConditions) ~= nil and rawConditions[1] == nil then return nil, "conditions must be an array of condition objects" end
+        if rawConditions.kind ~= nil then rawConditions = { rawConditions } end
+        local count, listErr = boundedArrayLength(rawConditions, "conditions", 32)
+        if not count then return nil, listErr end
         local conditions = {}
         for index, raw in ipairs(rawConditions) do
             if type(raw) ~= "table" then return nil, "condition #" .. index .. " must be an object" end
@@ -2248,7 +2260,9 @@ do
                 c.size = sz
             else return nil, "condition #" .. index .. " has unsupported kind: " .. c.kind end
             if c.operator == "in" then
-                if type(raw.values) ~= "table" or #raw.values == 0 then return nil, "condition #" .. index .. " operator 'in' needs values" end
+                local valueCount, valueErr = boundedArrayLength(raw.values, "condition #" .. index .. " values", 256)
+                if not valueCount then return nil, valueErr end
+                if valueCount == 0 then return nil, "condition #" .. index .. " operator 'in' needs values" end
                 c.values = {}
                 for vi, rv in ipairs(raw.values) do local val = parseBpNumber(rv); if val == nil then return nil, "condition #" .. index .. " has invalid values[" .. vi .. "]" end; c.values[vi] = val end
             elseif c.operator == "mask_eq" then
@@ -2308,9 +2322,9 @@ do
         local oneShot = params.one_shot ~= false
         return {
             capture_registers = params.capture_registers ~= false, capture_stack = params.capture_stack == true,
-            stack_depth = clampInt(params.stack_depth, 16, 1, 64), one_shot = oneShot,
+            stack_depth = clampInt(params.stack_depth, 16, 1, MAX_BP_STACK_DEPTH), one_shot = oneShot,
             max_hits = oneShot and 1 or clampInt(params.max_hits, 0, 0, MAX_BP_HITS),
-            max_triggers = clampInt(params.max_triggers, 256, 0, 1000000), conditions = conditions,
+            max_triggers = clampInt(params.max_triggers, 256, 0, 10000), conditions = conditions,
         }
     end
 
@@ -2629,7 +2643,8 @@ do
         vtableOffset = vtableOffset or 0
         local vtableSet, vtList = nil, nil
         if params.vtable_values ~= nil then
-            if type(params.vtable_values) ~= "table" then return nil, "vtable_values must be an array" end
+            local count, listErr = boundedArrayLength(params.vtable_values, "vtable_values", 4096)
+            if not count then return nil, listErr end
             vtableSet, vtList = {}, {}
             for i, raw in ipairs(params.vtable_values) do
                 local addr = parseAddressValue(raw); if not addr then return nil, "Invalid vtable_values[" .. i .. "]: " .. tostring(raw) end
@@ -2650,8 +2665,8 @@ do
         if needsVtable then noteRange(vtableOffset, ptrSize) end
 
         if params.filters ~= nil then
-            if type(params.filters) ~= "table" then return nil, "filters must be an array" end
-            if #params.filters > 32 then return nil, "filters exceeds maximum of 32" end
+            local count, listErr = boundedArrayLength(params.filters, "filters", 32)
+            if not count then return nil, listErr end
             for idx, raw in ipairs(params.filters) do
                 if type(raw) ~= "table" then return nil, "filters[" .. idx .. "] must be an object" end
                 local off = parseIntegerValue(raw.offset); if off == nil then return nil, "filters[" .. idx .. "] requires integer offset" end
@@ -2670,7 +2685,9 @@ do
                     local f = { offset = off, type = ftype, typeId = tid, size = sz, op = op, opId = opId }
                     if opId == 10 then
                     elseif opId == 8 then
-                        if type(raw.values) ~= "table" or #raw.values == 0 then return nil, "filters[" .. idx .. "] op 'in' requires non-empty values array" end
+                        local valueCount, valueErr = boundedArrayLength(raw.values, "filters[" .. idx .. "] values", 4096)
+                        if not valueCount then return nil, valueErr end
+                        if valueCount == 0 then return nil, "filters[" .. idx .. "] op 'in' requires non-empty values array" end
                         f.valueSet = {}
                         for vi, rv in ipairs(raw.values) do local n = parseObjectNumber(rv); if n == nil then return nil, "filters[" .. idx .. "] invalid values[" .. vi .. "]" end; f.valueSet[n] = true end
                     elseif opId == 7 then
@@ -2691,8 +2708,8 @@ do
 
         local extractors, extractMinOff, extractMaxEnd = {}, nil, nil
         if params.extract ~= nil then
-            if type(params.extract) ~= "table" then return nil, "extract must be an array" end
-            if #params.extract > 32 then return nil, "extract exceeds maximum of 32" end
+            local count, listErr = boundedArrayLength(params.extract, "extract", 32)
+            if not count then return nil, listErr end
             for idx, raw in ipairs(params.extract) do
                 if type(raw) ~= "table" then return nil, "extract[" .. idx .. "] must be an object" end
                 local off = parseIntegerValue(raw.offset); if off == nil then return nil, "extract[" .. idx .. "] requires integer offset" end
@@ -3105,9 +3122,10 @@ do
             totalCount, baseOffset, deref = fl.getCount(), parseIntegerValue(params.base_offset) or 0, params.deref == true
         else
             rawList = params.addresses
-            if type(rawList) ~= "table" or #rawList == 0 then return errResp("addresses mode requires non-empty addresses array") end
-            if #rawList > 10000 then return errResp("addresses exceeds maximum of 10000") end
-            totalCount = #rawList
+            local count, listErr = boundedArrayLength(rawList, "addresses", 10000)
+            if not count then return errResp(listErr) end
+            if count == 0 then return errResp("addresses mode requires non-empty addresses array") end
+            totalCount = count
         end
 
         local is64, pid, maxUserPtr = ctx.is64, ctx.pid, ctx.is64 and 0x7FFFFFFFFFFF or 0xFFFF0000
@@ -3789,26 +3807,31 @@ local function encodeResponse(payload, id)
     return (ok2 and encoded2) or '{"jsonrpc":"2.0","error":{"code":-32603,"message":"Response serialization failed"},"id":null}'
 end
 
+local function encodeRpcError(code, message, id)
+    return encodeResponse({ jsonrpc = "2.0", error = { code = code, message = message }, id = id or JSON_NULL }, id), code
+end
+
 local function dispatchRequest(jsonRequest)
     local ok, request = pcall(json.decode, jsonRequest)
-    if not ok or type(request) ~= "table" then return encodeResponse({ jsonrpc = "2.0", error = { code = -32700, message = "Parse error" }, id = nil }, nil) end
-    local method, params, rawId, authToken = request.method, request.params or {}, request.id, getAuthToken()
+    if not ok or type(request) ~= "table" then return encodeRpcError(-32700, "Parse error") end
+    local method, params, rawId, authToken = request.method, request.params, request.id, getAuthToken()
     local id = (type(rawId) == "number" or (type(rawId) == "string" and #rawId <= 128)) and rawId or nil
-    if authToken ~= nil and not tokensEqual(request.auth_token, authToken) then return encodeResponse({ jsonrpc = "2.0", error = { code = -32001, message = "Unauthorized: missing or invalid auth_token" }, id = id }, id) end
-    if type(method) ~= "string" or method == "" or #method > 128 then return encodeResponse({ jsonrpc = "2.0", error = { code = -32600, message = "Invalid Request: method must be a non-empty string (max 128 chars)" }, id = id }, id) end
-    if type(params) ~= "table" then return encodeResponse({ jsonrpc = "2.0", error = { code = -32602, message = "params must be an object" }, id = id }, id) end
+    if not authToken or not tokensEqual(request.auth_token, authToken) then return encodeRpcError(-32001, "Unauthorized: missing or invalid auth_token", id) end
+    if type(method) ~= "string" or method == "" or #method > 128 then return encodeRpcError(-32600, "Invalid Request: method must be a non-empty string (max 128 chars)", id) end
+    if params == nil then params = {} end
+    if type(params) ~= "table" or rawget(params, 1) ~= nil or getmetatable(params) ~= nil then return encodeRpcError(-32602, "params must be an object", id) end
     local handler = commandHandlers[method]
-    if not handler then return encodeResponse({ jsonrpc = "2.0", error = { code = -32601, message = "Method not found: " .. ssub(method, 1, 128) }, id = id }, id) end
+    if not handler then return encodeRpcError(-32601, "Method not found: " .. ssub(method, 1, 128), id) end
     local ok2, result = pcall(handler, params)
-    if not ok2 then return encodeResponse({ jsonrpc = "2.0", error = { code = -32603, message = "Internal error: " .. tostring(result) }, id = id }, id) end
+    if not ok2 then return encodeRpcError(-32603, "Internal error: " .. tostring(result), id) end
     return encodeResponse({ jsonrpc = "2.0", result = result, id = id }, id)
 end
 
 local function executeCommand(jsonRequest)
     serverState.lastActivityTick = getTickCount()
-    local response = dispatchRequest(jsonRequest)
+    local response, errorCode = dispatchRequest(jsonRequest)
     serverState.lastActivityTick = getTickCount()
-    return response
+    return response, errorCode
 end
 _G.__CE_MCP_BRIDGE_DISPATCHER = executeCommand
 serverState.dispatcherVersion = VERSION
@@ -3835,12 +3858,13 @@ local function PipeWorker(thread)
                     if len > 0 and len < MAX_REQUEST_BYTES then
                         local okPayload, payload = pcall(function() return pipe.readString(len) end)
                         if okPayload and payload and #payload == len then
-                            local response = nil
+                            local response, errorCode
                             thread.synchronize(function()
                                 if serverState.shutdownRequested or serverState.workerGeneration ~= generation then return end
                                 serverState.dispatchInProgress = true
-                                local okD, dRes = pcall(_G.__CE_MCP_BRIDGE_DISPATCHER or executeCommand, payload)
-                                response = okD and dRes or encodeResponse({ jsonrpc = "2.0", error = { code = -32603, message = "Dispatcher failed: " .. tostring(dRes) }, id = nil }, nil)
+                                local okD, dRes, dCode = pcall(_G.__CE_MCP_BRIDGE_DISPATCHER or executeCommand, payload)
+                                if okD then response, errorCode = dRes, dCode
+                                else response, errorCode = encodeRpcError(-32603, "Dispatcher failed: " .. tostring(dRes)) end
                                 serverState.dispatchInProgress = false
                             end)
                             if response and not thread.Terminated and serverState.workerGeneration == generation then
@@ -3855,10 +3879,10 @@ local function PipeWorker(thread)
                                 if (not okWB) or (not pipe.Connected) or type(bodyWritten) ~= "number" or bodyWritten < rLen then
                                     if not thread.Terminated then log("Thread: writeString failed (" .. tostring(bodyWritten) .. "), reconnecting client") end; break
                                 end
-                                if sfind(response, '"code":-32001', 1, true) then
+                                if errorCode == -32001 then
                                     if not thread.Terminated then log("Thread: disconnecting unauthorized client") end
                                     break
-                                elseif sfind(response, '"code":-32700', 1, true) or sfind(response, '"code":-32600', 1, true) then
+                                elseif errorCode == -32700 or errorCode == -32600 then
                                     consecutiveBad = consecutiveBad + 1
                                     if consecutiveBad >= MAX_CONSECUTIVE_BAD_REQUESTS then
                                         if not thread.Terminated then log("Thread: disconnecting client after repeated malformed requests") end
@@ -3945,6 +3969,10 @@ function StopMCPBridge()
 end
 
 function StartMCPBridge(forceRestart)
+    if not getAuthToken() then
+        log("MCP Bridge start skipped: configure CE_MCP_AUTH_TOKEN in Cheat Engine before starting the bridge.")
+        return false
+    end
     forceRestart = (forceRestart == true)
     if (not forceRestart) and serverState.workerThread and serverState.workerDone ~= true then
         if serverState.workerHotReload == true and serverState.workerTransportVersion == TRANSPORT_VERSION and serverState.workerPipeName == PIPE_NAME then

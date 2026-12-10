@@ -133,7 +133,8 @@ class PipeClientConnectTests(unittest.TestCase):
             check_pipe.win32file,
             "CreateFile",
             side_effect=[missing, missing, fake_handle],
-        ) as create_file, patch.object(check_pipe.time, "sleep") as sleep_mock:
+        ) as create_file, patch.object(check_pipe.time, "sleep") as sleep_mock, \
+             patch.object(client, "_verify_pipe_server_identity", return_value=True):
             self.assertTrue(client.connect())
         self.assertIs(client.handle, fake_handle)
         self.assertEqual(create_file.call_count, 3)
@@ -152,7 +153,8 @@ class PipeClientConnectTests(unittest.TestCase):
             check_pipe.win32file,
             "CreateFile",
             side_effect=[busy, fake_handle],
-        ) as create_file, patch.object(check_pipe.win32pipe, "WaitNamedPipe") as wait_pipe:
+        ) as create_file, patch.object(check_pipe.win32pipe, "WaitNamedPipe") as wait_pipe, \
+             patch.object(client, "_verify_pipe_server_identity", return_value=True):
             self.assertTrue(client.connect())
         self.assertIs(client.handle, fake_handle)
         self.assertEqual(create_file.call_count, 2)

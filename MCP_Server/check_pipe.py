@@ -5,7 +5,7 @@
 
 Requires only stdlib + pywin32 (deliberately not the `mcp` package).
 """
-import argparse, ctypes, io, json, os, re, stat, struct, sys, time
+import argparse, json, os, re, stat, struct, sys, time
 from pathlib import Path
 
 try:
@@ -107,10 +107,33 @@ def decode_text_bytes(raw, encoding="auto"):
 
 def _is_unc_or_device_path(raw_path):
     """Return True if raw_path looks like a UNC share or Windows device namespace path."""
-    if not isinstance(raw_path, str):
-        return False
-    s = raw_path.strip()
-    return s.startswith(("\\\\", "//"))
+    return raw_path.strip().replace("/", "\\").startswith("\\\\")
+
+
+def _check_local_path(path):
+    raw = str(path)
+    if "\x00" in raw or _is_unc_or_device_path(raw):
+        raise ValueError("UNC, device paths, and NUL characters are not permitted")
+    if sys.platform == "win32":
+        if ":" in os.path.splitdrive(raw)[1]:
+            raise ValueError("Windows alternate data streams are not permitted")
+        is_reserved = getattr(os.path, "isreserved", None)
+        reserved = is_reserved(raw) if is_reserved else path.is_reserved()
+        if reserved:
+            raise ValueError("Reserved Windows file names are not permitted")
+        drive_type = win32file.GetDriveType(path.anchor)
+        if drive_type not in (win32con.DRIVE_FIXED, win32con.DRIVE_REMOVABLE, win32con.DRIVE_CDROM, win32con.DRIVE_RAMDISK):
+            raise PermissionError("Path must be on a local Windows drive")
+
+
+def _resolve_local_path(raw):
+    if "\x00" in raw or _is_unc_or_device_path(raw):
+        raise ValueError("UNC, device paths, and NUL characters are not permitted")
+    path = Path(raw).expanduser().absolute()
+    _check_local_path(path)
+    resolved = path.resolve()
+    _check_local_path(resolved)
+    return resolved
 
 
 def parse_allowed_roots(raw=None):
@@ -125,14 +148,7 @@ def parse_allowed_roots(raw=None):
         entries = [part.strip() for part in raw.split(os.pathsep) if part.strip()]
     else:
         raise ValueError(f"allowed_roots must be a string or sequence of paths, got {type(raw).__name__}")
-    roots = []
-    for entry in entries:
-        if "\x00" in entry or _is_unc_or_device_path(entry):
-            raise ValueError(f"Invalid allowed file root: {entry!r}")
-        p = Path(entry).expanduser()
-        p = (Path.cwd() / p).resolve(strict=False) if not p.is_absolute() else p.resolve(strict=False)
-        roots.append(p)
-    return tuple(roots)
+    return tuple(_resolve_local_path(entry) for entry in entries)
 
 
 def _path_is_within_root(target_path, root_path):
@@ -145,8 +161,7 @@ def _path_is_within_root(target_path, root_path):
         return False
 
 
-def validate_local_file_path(path, *, allowed_roots=None, require_allowed_roots=False):
-    """Validate a local file path against NUL/UNC/device paths and optional allowed local roots."""
+def _validate_local_file_path(path, roots, require_allowed_roots):
     if isinstance(path, Path):
         raw = str(path)
     elif isinstance(path, str):
@@ -155,26 +170,48 @@ def validate_local_file_path(path, *, allowed_roots=None, require_allowed_roots=
         raise ValueError("file_path must be a non-empty string or Path")
     if not raw:
         raise ValueError("file_path must be a non-empty string")
-    if "\x00" in raw:
-        raise ValueError("file_path must not contain NUL bytes")
-    if _is_unc_or_device_path(raw):
-        raise ValueError(f"UNC and device paths are not permitted: {raw!r}")
-    p = Path(raw).expanduser()
-    resolved = (Path.cwd() / p).resolve(strict=False) if not p.is_absolute() else p.resolve(strict=False)
-    roots = parse_allowed_roots(allowed_roots) if allowed_roots is not None else ()
     if require_allowed_roots and not roots:
         raise PermissionError(
             "Local file access is disabled until CE_MCP_ALLOWED_FILE_ROOTS is configured "
             "with one or more allowed local directories."
         )
-    if roots and not any(_path_is_within_root(resolved, root) for root in roots):
-        raise PermissionError(f"Access denied: {resolved} is outside CE_MCP_ALLOWED_FILE_ROOTS")
+    resolved = _resolve_local_path(raw)
+    _check_allowed_root(resolved, roots)
     return resolved
 
 
-def read_text_file(path, max_bytes=None, encoding="auto", *, allowed_roots=None, require_allowed_roots=False):
-    """Read and auto-decode a local text file within size and optional root-directory limits."""
-    p = validate_local_file_path(path, allowed_roots=allowed_roots, require_allowed_roots=require_allowed_roots)
+def _check_allowed_root(path, roots):
+    if roots and not any(_path_is_within_root(path, root) for root in roots):
+        raise PermissionError(f"Access denied: {path} is outside CE_MCP_ALLOWED_FILE_ROOTS")
+
+
+def validate_local_file_path(path, *, allowed_roots=None, require_allowed_roots=False):
+    """Validate a local file path and any configured root-directory limits."""
+    roots = parse_allowed_roots(allowed_roots) if allowed_roots is not None else ()
+    return _validate_local_file_path(path, roots, require_allowed_roots)
+
+
+def _opened_local_file_path(file, path):
+    if sys.platform != "win32":
+        return path
+    import msvcrt
+
+    handle = msvcrt.get_osfhandle(file.fileno())
+    if win32file.GetFileType(handle) != win32con.FILE_TYPE_DISK:
+        raise PermissionError("Opened file is not on a Windows disk")
+    resolved = win32file.GetFinalPathNameByHandle(handle, 0)
+    # This Win32 API returns local drive-letter paths with the extended-length prefix.
+    if not re.match(r"^\\\\\?\\[A-Za-z]:\\", resolved):
+        raise PermissionError("Opened file has no local Windows drive path")
+    final_path = Path(resolved[4:])
+    _check_local_path(final_path)
+    return final_path
+
+
+def read_text_file_with_path(path, max_bytes=None, encoding="auto", *, allowed_roots=None, require_allowed_roots=False):
+    """Return decoded text, encoding, and the verified opened file path."""
+    roots = parse_allowed_roots(allowed_roots) if allowed_roots is not None else ()
+    p = _validate_local_file_path(path, roots, require_allowed_roots)
     limit = MAX_LOCAL_FILE_BYTES if max_bytes is None else max(1, int(max_bytes))
     try:
         st = p.stat()
@@ -186,16 +223,26 @@ def read_text_file(path, max_bytes=None, encoding="auto", *, allowed_roots=None,
     if st.st_size > limit:
         raise ValueError(f"File too large: {st.st_size} bytes (limit {limit} bytes) for {p}")
     with p.open("rb") as f:
-        try:
-            fd_stat = os.fstat(f.fileno())
-        except (AttributeError, io.UnsupportedOperation, OSError):
-            fd_stat = None
-        if fd_stat is not None and not stat.S_ISREG(fd_stat.st_mode):
+        fd_stat = os.fstat(f.fileno())
+        if not stat.S_ISREG(fd_stat.st_mode):
             raise IsADirectoryError(f"Path is not a regular file: {p}")
+        final_path = _opened_local_file_path(f, p)
+        _check_allowed_root(final_path, roots)
+        if fd_stat.st_size > limit:
+            raise ValueError(f"File too large: exceeded limit of {limit} bytes for {final_path}")
         raw = f.read(limit + 1)
     if len(raw) > limit:
-        raise ValueError(f"File too large: exceeded limit of {limit} bytes while reading {p}")
-    return decode_text_bytes(raw, encoding)
+        raise ValueError(f"File too large: exceeded limit of {limit} bytes while reading {final_path}")
+    text, used_encoding = decode_text_bytes(raw, encoding)
+    return text, used_encoding, final_path
+
+
+def read_text_file(path, max_bytes=None, encoding="auto", *, allowed_roots=None, require_allowed_roots=False):
+    """Read and auto-decode a local text file within size and optional root-directory limits."""
+    text, used_encoding, _ = read_text_file_with_path(
+        path, max_bytes, encoding, allowed_roots=allowed_roots, require_allowed_roots=require_allowed_roots,
+    )
+    return text, used_encoding
 
 
 def load_auth_token_from_file(path):
@@ -243,69 +290,39 @@ class PipeClient:
         )
 
     @staticmethod
-    def _extract_native_handle(handle):
-        if isinstance(handle, int) and not isinstance(handle, bool):
-            return handle
-        raw = getattr(handle, "handle", None)
-        if isinstance(raw, int) and not isinstance(raw, bool):
-            return raw
-        return None
-
-    @staticmethod
-    def _get_pipe_server_pid(native_handle):
-        kernel32 = ctypes.windll.kernel32
-        pid = ctypes.c_ulong(0)
-        ok = kernel32.GetNamedPipeServerProcessId(ctypes.c_void_p(native_handle), ctypes.byref(pid))
-        if not ok:
-            raise OSError(f"GetNamedPipeServerProcessId failed (winerror={ctypes.get_last_error()})")
-        return int(pid.value)
+    def _get_pipe_server_pid(handle):
+        return win32pipe.GetNamedPipeServerProcessId(handle)
 
     @staticmethod
     def _get_process_user_sid(pid):
         """Return the Windows user SID string for pid (or current process when pid is None)."""
+        import win32security
+
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        TOKEN_QUERY = 0x0008
-        TokenUser = 1
-        kernel32 = ctypes.windll.kernel32
-        advapi32 = ctypes.windll.advapi32
-        proc_handle = kernel32.GetCurrentProcess() if pid is None else kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-        if not proc_handle:
-            raise OSError(f"OpenProcess({pid}) failed")
-        tok_handle = ctypes.c_void_p()
+        proc_handle = win32api.GetCurrentProcess() if pid is None else win32api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         try:
-            if not advapi32.OpenProcessToken(ctypes.c_void_p(proc_handle), TOKEN_QUERY, ctypes.byref(tok_handle)):
-                raise OSError("OpenProcessToken failed")
-            needed = ctypes.c_ulong(0)
-            advapi32.GetTokenInformation(tok_handle, TokenUser, None, 0, ctypes.byref(needed))
-            if needed.value == 0:
-                raise OSError("GetTokenInformation size query failed")
-            buf = ctypes.create_string_buffer(needed.value)
-            if not advapi32.GetTokenInformation(tok_handle, TokenUser, buf, needed.value, ctypes.byref(needed)):
-                raise OSError("GetTokenInformation(TokenUser) failed")
-            sid_ptr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p)).contents
-            sid_str_ptr = ctypes.c_wchar_p()
-            if not advapi32.ConvertSidToStringSidW(sid_ptr, ctypes.byref(sid_str_ptr)):
-                raise OSError("ConvertSidToStringSidW failed")
+            tok_handle = win32security.OpenProcessToken(proc_handle, win32con.TOKEN_QUERY)
             try:
-                return sid_str_ptr.value
+                sid, _ = win32security.GetTokenInformation(tok_handle, win32security.TokenUser)
+                return win32security.ConvertSidToStringSid(sid)
             finally:
-                kernel32.LocalFree(sid_str_ptr)
+                win32api.CloseHandle(tok_handle)
         finally:
-            if tok_handle.value:
-                kernel32.CloseHandle(tok_handle)
             if pid is not None:
-                kernel32.CloseHandle(ctypes.c_void_p(proc_handle))
+                win32api.CloseHandle(proc_handle)
 
     def _verify_pipe_server_identity(self, handle):
         """Verify the connected named-pipe server belongs to the expected PID / current Windows user."""
-        native_handle = self._extract_native_handle(handle)
-        if native_handle is None or sys.platform != "win32":
+        if sys.platform != "win32":
             return True
         expected_pid_raw = (os.getenv("CE_MCP_EXPECTED_SERVER_PID") or "").strip()
         allow_cross_user = (os.getenv("CE_MCP_ALLOW_CROSS_USER_PIPE") or "").strip().lower() in ("1", "true", "yes")
+        if allow_cross_user and not expected_pid_raw:
+            self.last_connect_error = "CE_MCP_ALLOW_CROSS_USER_PIPE requires CE_MCP_EXPECTED_SERVER_PID"
+            return False
         try:
-            server_pid = self._get_pipe_server_pid(native_handle)
-        except OSError as exc:
+            server_pid = self._get_pipe_server_pid(handle)
+        except (AttributeError, OSError, TypeError, pywintypes.error) as exc:
             self.last_connect_error = f"pipe server identity check failed: {exc}"
             return False
         if expected_pid_raw:
@@ -321,7 +338,7 @@ class PipeClient:
             try:
                 current_sid = self._get_process_user_sid(None)
                 server_sid = self._get_process_user_sid(server_pid)
-            except OSError as exc:
+            except (ImportError, OSError, pywintypes.error) as exc:
                 self.last_connect_error = (
                     f"pipe server owner verification failed for PID {server_pid} ({exc}); "
                     "set CE_MCP_ALLOW_CROSS_USER_PIPE=1 only if Cheat Engine intentionally runs under another account"
@@ -330,7 +347,7 @@ class PipeClient:
             if not current_sid or server_sid != current_sid:
                 self.last_connect_error = (
                     f"refused pipe server owned by a different Windows account (PID {server_pid}); "
-                    "set CE_MCP_ALLOW_CROSS_USER_PIPE=1 only if intentional"
+                    "set CE_MCP_ALLOW_CROSS_USER_PIPE=1 and CE_MCP_EXPECTED_SERVER_PID only if intentional"
                 )
                 return False
         return True

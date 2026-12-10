@@ -281,11 +281,12 @@ def build_runtime():
 
     rt = LUA.LuaRuntime()
     rt.globals()["py_read_byte"] = lambda addr: memory.get(int(addr), 0)
+    rt.globals()["CE_MCP_AUTH_TOKEN"] = "offline-suite-token"
     rt.execute(STUBS)
 
     src = open(BRIDGE, encoding="utf-8").read()
     src = src.replace("\nStartMCPBridge(false)", "\n-- autostart disabled for offline tests")
-    src += "\n_G.__TEST = { executeCommand = executeCommand, idleWatchdogTick = idleWatchdogTick }\n"
+    src += "\n_G.__TEST = { executeCommand = function(request) return (executeCommand(request)) end, idleWatchdogTick = idleWatchdogTick }\n"
 
     loaded = rt.eval("load")(src, "bridge")
     if isinstance(loaded, tuple):
@@ -293,7 +294,17 @@ def build_runtime():
     if loaded is None:
         raise SystemExit("ce_mcp_bridge.lua failed to load")
     loaded()
-    return rt.globals()["__TEST"]["executeCommand"], rt
+    dispatch = rt.globals()["__TEST"]["executeCommand"]
+
+    def execute(payload, authenticate=True):
+        payload = payload.lstrip()
+        if authenticate and payload.startswith("{"):
+            suffix = payload[1:]
+            comma = "" if suffix.lstrip().startswith("}") else ","
+            payload = '{"auth_token":"offline-suite-token"' + comma + suffix
+        return dispatch(payload)
+
+    return execute, rt
 
 
 def test_debugger_preflight():
@@ -580,7 +591,7 @@ def test_dispatcher():
     state["workerThread"] = rt.globals()["createThread"](None)
     state["workerDone"] = False
     state["workerVersion"] = "11.6.2"
-    state["workerTransportVersion"] = 1
+    state["workerTransportVersion"] = 2
     state["workerPipeName"] = "CE_MCP_Bridge_v99"
     state["workerHotReload"] = True
     state["workerGeneration"] = 10
@@ -1547,7 +1558,7 @@ def test_bridge_hardening_regressions():
         _G.__pw_write_string_calls = 0
         _G.__pw_disconnects = 0
         _G.createPipe = function()
-            local req = '{"jsonrpc":"2.0","method":"ping","id":1}'
+            local req = '{"jsonrpc":"2.0","method":"ping","id":1,"auth_token":"offline-suite-token"}'
             local n = #req
             local sent = false
             local p
@@ -1642,12 +1653,12 @@ def test_bridge_hardening_regressions():
     execute_cx, rt_cx = build_runtime()
     cx_id = [0]
 
-    def call_cx(method, params=None, auth_token=None):
+    def call_cx(method, params=None, auth_token="offline-suite-token"):
         cx_id[0] += 1
         req = {"jsonrpc": "2.0", "method": method, "params": params or {}, "id": cx_id[0]}
         if auth_token is not None:
             req["auth_token"] = auth_token
-        return json.loads(execute_cx(json.dumps(req)))
+        return json.loads(execute_cx(json.dumps(req), authenticate=False))
 
     # 1. writeBytes native byte-count checks (0, partial, nil, false, exact)
     rt_cx.execute('_G.__wb_ret = 0; _G.writeBytes = function() return _G.__wb_ret end')
@@ -1716,9 +1727,9 @@ def test_bridge_hardening_regressions():
             check(f"{method} rejects null hole offsets {raw_offsets}",
                   res.get("success") is False and "null" in res.get("error", "").lower(), res)
 
-    # 4. Optional CE_MCP_AUTH_TOKEN authentication
+    # 4. Required CE_MCP_AUTH_TOKEN authentication
     rt_cx.globals()["CE_MCP_AUTH_TOKEN"] = "s3cr3t-token"
-    env_no_tok = call_cx("ping")
+    env_no_tok = call_cx("ping", auth_token=None)
     env_bad_tok = call_cx("ping", auth_token="wrong-token")
     env_ok_tok = call_cx("ping", auth_token="s3cr3t-token")
     env_status = call_cx("status", auth_token="s3cr3t-token")
@@ -1731,7 +1742,7 @@ def test_bridge_hardening_regressions():
     check("status reports auth_required=True without leaking token",
           env_status.get("result", {}).get("auth_required") is True and "s3cr3t-token" not in json.dumps(env_status),
           env_status)
-    rt_cx.globals()["CE_MCP_AUTH_TOKEN"] = None
+    rt_cx.globals()["CE_MCP_AUTH_TOKEN"] = "offline-suite-token"
 
 
 def test_large_object_scan_and_async_memscan():

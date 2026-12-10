@@ -203,7 +203,8 @@ class PipeIdentityAndImpersonationTests(unittest.TestCase):
     def test_connect_uses_anti_impersonation_flags(self):
         client = check_pipe.PipeClient("CE_MCP_test_flags", connect_wait_ms=200)
         fake_handle = object()
-        with patch.object(check_pipe.win32file, "CreateFile", return_value=fake_handle) as create_file:
+        with patch.object(check_pipe.win32file, "CreateFile", return_value=fake_handle) as create_file, \
+             patch.object(client, "_verify_pipe_server_identity", return_value=True):
             self.assertTrue(client.connect())
         flags = create_file.call_args[0][5]
         self.assertEqual(flags, check_pipe._PIPE_OPEN_FLAGS)
@@ -244,6 +245,23 @@ class PipeIdentityAndImpersonationTests(unittest.TestCase):
         self.assertIsNone(client.handle)
         close_handle.assert_called_once_with(4242)
         self.assertIn("PID mismatch", client.last_connect_error)
+
+    def test_cross_user_pipe_requires_an_explicit_matching_pid(self):
+        client = check_pipe.PipeClient("CE_MCP_test_cross_user")
+        with patch.object(check_pipe.sys, "platform", "win32"), \
+             patch.object(client, "_get_pipe_server_pid", return_value=7777), \
+             patch.dict(os.environ, {"CE_MCP_ALLOW_CROSS_USER_PIPE": "1"}, clear=True):
+            self.assertFalse(client._verify_pipe_server_identity(4242))
+            self.assertIn("requires CE_MCP_EXPECTED_SERVER_PID", client.last_connect_error)
+            with patch.dict(os.environ, {"CE_MCP_EXPECTED_SERVER_PID": "7777"}):
+                self.assertTrue(client._verify_pipe_server_identity(4242))
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows handles")
+    def test_windows_identity_metadata_is_required(self):
+        client = check_pipe.PipeClient("CE_MCP_test_identity")
+        self.assertFalse(client._verify_pipe_server_identity(object()))
+        self.assertIn("pipe server identity check failed", client.last_connect_error)
+        self.assertEqual(client._get_process_user_sid(os.getpid()), client._get_process_user_sid(None))
 
 
 class LocalFileRootRestrictionTests(unittest.TestCase):
@@ -296,6 +314,28 @@ class LocalFileRootRestrictionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check_pipe.validate_local_file_path(bad)
 
+    @unittest.skipUnless(sys.platform == "win32", "requires a Windows file handle")
+    def test_file_reader_checks_opened_handle_policy_before_decoding(self):
+        with tempfile.TemporaryDirectory() as work:
+            allowed = Path(work) / "allowed"
+            allowed.mkdir()
+            script = allowed / "script.lua"
+            script.write_text("return 1\n", encoding="utf-8")
+            text, _, resolved = check_pipe.read_text_file_with_path(script, allowed_roots=[allowed])
+            self.assertIn("return 1", text)
+            self.assertEqual(resolved, script.resolve())
+
+            for path, error, message in (
+                ("\\\\?\\" + str(Path(work).resolve() / "other.lua"), PermissionError, "outside"),
+                (r"\\?\UNC\files\tools\script.lua", PermissionError, "local Windows drive path"),
+            ):
+                with self.subTest(path=path), \
+                     patch.object(check_pipe.win32file, "GetFinalPathNameByHandle", return_value=path), \
+                     patch.object(check_pipe, "decode_text_bytes") as decode:
+                    with self.assertRaisesRegex(error, message):
+                        check_pipe.read_text_file(script, allowed_roots=[allowed])
+                    decode.assert_not_called()
+
 
 class MalformedRequestBoundsTests(unittest.TestCase):
     def test_python_pointer_offsets_write_string_and_breakpoint_bounds(self):
@@ -316,13 +356,26 @@ class MalformedRequestBoundsTests(unittest.TestCase):
             self.assertEqual(params["max_triggers"], 10000)
             self.assertEqual(params["max_hits"], 500)
 
+    def test_python_preserves_breakpoint_zero_sentinels_and_limits_nested_sizes(self):
+        with patch.object(server.ce_client, "send_command", return_value={"success": True}) as send:
+            server.set_breakpoint("0x401000", one_shot=False, max_hits=0, max_triggers=0)
+            params = send.call_args.args[1]
+            self.assertEqual((params["max_hits"], params["max_triggers"]), (0, 0))
+            send.reset_mock()
+            with self.assertRaisesRegex(ValueError, "maximum of 256"):
+                server.set_breakpoint("0x401000", conditions=[{"operator": "in", "values": list(range(257))}])
+            with self.assertRaisesRegex(ValueError, "maximum of 4096"):
+                server.scan_objects(filters=[{"op": "in", "values": list(range(4097))}])
+            send.assert_not_called()
+
 
 @unittest.skipUnless(_HAS_LUPA, "lupa not installed")
 class LuaBridgeHardeningTests(unittest.TestCase):
     @staticmethod
-    def _load_bridge(extra_globals=None):
+    def _load_bridge(extra_globals=None, *, fixture=""):
         rt = LuaRuntime(unpack_returned_tuples=True)
         g = rt.globals()
+        g["CE_MCP_AUTH_TOKEN"] = "synthetic-test-token"
         g["getTickCount"] = lambda: 1000
         g["getOpenedProcessID"] = lambda: 1234
         g["targetIs64Bit"] = lambda: True
@@ -334,7 +387,7 @@ class LuaBridgeHardeningTests(unittest.TestCase):
             for k, v in extra_globals.items():
                 g[k] = v
         lua_src = (Path(MCP_SERVER_DIR) / "ce_mcp_bridge.lua").read_text(encoding="utf-8")
-        rt.execute(lua_src)
+        rt.execute(lua_src + "\n" + fixture)
         return rt
 
     def test_lua_rejects_invalid_pipe_name_at_startup(self):
@@ -349,28 +402,78 @@ class LuaBridgeHardeningTests(unittest.TestCase):
 
         # Deeply nested JSON returns -32700 Parse error cleanly instead of stack overflow
         deep_json = "[" * 80 + "]" * 80
-        resp = json.loads(dispatch(deep_json))
+        raw, code = dispatch(deep_json)
+        resp = json.loads(raw)
         self.assertEqual(resp["error"]["code"], -32700)
+        self.assertEqual(code, -32700)
+
+        def request(method, params, req_id):
+            raw, _ = dispatch(json.dumps({
+                "jsonrpc": "2.0", "id": req_id, "method": method, "params": params,
+                "auth_token": "synthetic-test-token",
+            }))
+            return json.loads(raw)
 
         # Oversized method name rejected with -32600 and not echoed back
         huge_method = "m" * 500
-        resp2 = json.loads(dispatch(json.dumps({"jsonrpc": "2.0", "id": 1, "method": huge_method, "params": {}})))
+        resp2 = request(huge_method, {}, 1)
         self.assertEqual(resp2["error"]["code"], -32600)
         self.assertNotIn(huge_method, resp2["error"]["message"])
 
         # Oversized/table id normalized to null
-        resp3 = json.loads(dispatch(json.dumps({"jsonrpc": "2.0", "id": {"huge": "obj"}, "method": "ping", "params": {}})))
+        resp3 = request("ping", {}, {"huge": "obj"})
         self.assertIsNone(resp3.get("id"))
 
         # Pointer chain > 64 offsets rejected
-        resp4 = json.loads(dispatch(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "read_pointer_chain", "params": {"base": "0x1000", "offsets": [0] * 65}})))
+        resp4 = request("read_pointer_chain", {"base": "0x1000", "offsets": [0] * 65}, 2)
         self.assertFalse(resp4["result"]["success"])
         self.assertIn("exceeds maximum", resp4["result"]["error"])
 
         # write_string > 65536 bytes rejected
-        resp5 = json.loads(dispatch(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "write_string", "params": {"address": "0x1000", "value": "A" * 65537}})))
+        resp5 = request("write_string", {"address": "0x1000", "value": "A" * 65537}, 3)
         self.assertFalse(resp5["result"]["success"])
         self.assertIn("too large", resp5["result"]["error"])
+        for params in (False, [False], [None]):
+            with self.subTest(params=params):
+                self.assertEqual(request("ping", params, 4)["error"]["code"], -32602)
+        conditions = [{"register": "RAX", "operator": "in", "values": list(range(257))}]
+        bp = request("set_breakpoint", {"address": "0x1000", "conditions": conditions}, 5)
+        self.assertIn("maximum of 256", bp["result"]["error"])
+        scan = request("scan_objects", {"mode": "addresses", "addresses": ["0x1000"], "vtable_values": [0] * 4097}, 6)
+        self.assertIn("maximum of 4096", scan["result"]["error"])
+
+    def test_lua_success_keeps_nested_result_codes_separate_from_dispatch_errors(self):
+        rt = self._load_bridge(fixture="""
+            commandHandlers.test_status = function()
+                return { success = true, detail = { code = -32001 } }
+            end
+        """)
+        dispatch = rt.globals()["__CE_MCP_BRIDGE_DISPATCHER"]
+        raw, code = dispatch(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "test_status",
+            "auth_token": "synthetic-test-token",
+        }))
+        result = json.loads(raw)["result"]
+        self.assertTrue(result["success"])
+        self.assertEqual(result["detail"]["code"], -32001)
+        self.assertIsNone(code)
+
+    def test_lua_requires_token_before_starting_and_on_each_request(self):
+        create_thread = Mock(return_value=types.SimpleNamespace(Terminated=True))
+        rt = self._load_bridge({"CE_MCP_AUTH_TOKEN": "", "createThread": create_thread})
+        create_thread.assert_not_called()
+        dispatch = rt.globals()["__CE_MCP_BRIDGE_DISPATCHER"]
+        payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping", "auth_token": "synthetic-local-token"})
+        raw, denial_code = dispatch(payload)
+        self.assertEqual(denial_code, -32001)
+        self.assertEqual(json.loads(raw)["error"]["code"], denial_code)
+
+        rt.globals()["CE_MCP_AUTH_TOKEN"] = "synthetic-local-token"
+        self.assertTrue(rt.globals()["StartMCPBridge"](False))
+        create_thread.assert_called_once()
+        raw, success_code = dispatch(payload)
+        self.assertIsNone(success_code)
+        self.assertTrue(json.loads(raw)["result"]["success"])
 
     def test_lua_auth_token_constant_time_and_different_lengths(self):
         rt = self._load_bridge({"CE_MCP_AUTH_TOKEN": "synthetic-secret-1234"})
@@ -380,11 +483,15 @@ class LuaBridgeHardeningTests(unittest.TestCase):
             req = {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}
             if bad_tok is not None:
                 req["auth_token"] = bad_tok
-            resp = json.loads(dispatch(json.dumps(req)))
+            raw, code = dispatch(json.dumps(req))
+            resp = json.loads(raw)
             self.assertEqual(resp["error"]["code"], -32001)
+            self.assertEqual(code, -32001)
 
-        ok_resp = json.loads(dispatch(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}, "auth_token": "synthetic-secret-1234"})))
+        raw, code = dispatch(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}, "auth_token": "synthetic-secret-1234"}))
+        ok_resp = json.loads(raw)
         self.assertTrue(ok_resp["result"]["success"])
+        self.assertIsNone(code)
 
     def test_lua_pipe_worker_disconnects_on_unauthorized_request(self):
         rt = LuaRuntime(unpack_returned_tuples=True)
