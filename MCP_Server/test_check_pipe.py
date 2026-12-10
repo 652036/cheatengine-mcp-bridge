@@ -139,7 +139,8 @@ class PipeClientConnectTests(unittest.TestCase):
         self.assertEqual(create_file.call_count, 3)
         self.assertEqual(sleep_mock.call_count, 2)
         flags = create_file.call_args[0][5]
-        self.assertEqual(flags, check_pipe.win32con.FILE_FLAG_OVERLAPPED)
+        self.assertEqual(flags, check_pipe._PIPE_OPEN_FLAGS)
+        self.assertTrue(flags & check_pipe.win32con.FILE_FLAG_OVERLAPPED)
 
     def test_connect_rides_out_transient_pipe_busy(self):
         client = check_pipe.PipeClient(r"\\.\pipe\CE_MCP_mock_busy", connect_wait_ms=2500)

@@ -1,0 +1,462 @@
+"""Cross-platform defensive security hardening tests for check_pipe.py, mcp_cheatengine.py, and ce_mcp_bridge.lua.
+
+Uses synthetic fixtures and mocked Win32/CE boundaries; requires no live Cheat Engine or external systems.
+"""
+
+import io
+import json
+import os
+import struct
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+MCP_SERVER_DIR = str(Path(__file__).resolve().parent)
+if MCP_SERVER_DIR not in sys.path:
+    sys.path.insert(0, MCP_SERVER_DIR)
+
+
+def _install_pywin32_stubs_if_missing():
+    """Install minimal pywin32 stubs on non-Windows hosts so pure-Python logic can be tested."""
+    try:
+        import pywintypes  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    class _WinError(Exception):
+        def __init__(self, winerror=0, funcname="", strerror=""):
+            super().__init__(winerror, funcname, strerror)
+            self.winerror = winerror
+            self.funcname = funcname
+            self.strerror = strerror
+
+    class _Overlapped:
+        def __init__(self):
+            self.hEvent = None
+
+    pywintypes = types.ModuleType("pywintypes")
+    pywintypes.error = _WinError
+    pywintypes.OVERLAPPED = _Overlapped
+
+    win32api = types.ModuleType("win32api")
+    win32api.CloseHandle = lambda _h: None
+
+    win32con = types.ModuleType("win32con")
+    win32con.FILE_FLAG_OVERLAPPED = 0x40000000
+    win32con.SECURITY_SQOS_PRESENT = 0x00100000
+    win32con.SECURITY_ANONYMOUS = 0x00000000
+    win32con.WAIT_OBJECT_0 = 0
+    win32con.WAIT_TIMEOUT = 258
+    win32con.WAIT_FAILED = 0xFFFFFFFF
+
+    win32event = types.ModuleType("win32event")
+    win32event.CreateEvent = lambda *args: object()
+    win32event.ResetEvent = lambda _h: None
+    win32event.WaitForSingleObject = lambda _h, _ms: win32con.WAIT_OBJECT_0
+
+    win32file = types.ModuleType("win32file")
+    win32file.GENERIC_READ = 0x80000000
+    win32file.GENERIC_WRITE = 0x40000000
+    win32file.OPEN_EXISTING = 3
+    win32file.CreateFile = lambda *args: object()
+    win32file.CloseHandle = lambda _h: None
+    win32file.CancelIo = lambda _h: None
+    win32file.GetOverlappedResult = lambda *args: 0
+    win32file.ReadFile = lambda *args: (0, b"")
+    win32file.WriteFile = lambda *args: (0, 0)
+    win32file.AllocateReadBuffer = lambda n: bytearray(n)
+
+    win32pipe = types.ModuleType("win32pipe")
+    win32pipe.WaitNamedPipe = lambda *args: None
+
+    for name, mod in (
+        ("pywintypes", pywintypes),
+        ("win32api", win32api),
+        ("win32con", win32con),
+        ("win32event", win32event),
+        ("win32file", win32file),
+        ("win32pipe", win32pipe),
+    ):
+        sys.modules.setdefault(name, mod)
+
+
+_install_pywin32_stubs_if_missing()
+
+import check_pipe  # noqa: E402
+import mcp_cheatengine as server  # noqa: E402
+
+try:
+    from lupa import LuaRuntime
+    _HAS_LUPA = True
+except ImportError:
+    _HAS_LUPA = False
+
+
+class PipeNameValidationTests(unittest.TestCase):
+    def test_valid_pipe_names_accepted(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(check_pipe.normalize_pipe_name(None), r"\\.\pipe\CE_MCP_Bridge_v99")
+            self.assertEqual(check_pipe.normalize_pipe_name("  CE_MCP_alt-1.2  "), r"\\.\pipe\CE_MCP_alt-1.2")
+            self.assertEqual(check_pipe.normalize_pipe_name(r"\\.\pipe\MyPipe_01"), r"\\.\pipe\MyPipe_01")
+            self.assertEqual(check_pipe.normalize_pipe_name(r"\\.\PIPE\UpperPrefix"), r"\\.\PIPE\UpperPrefix")
+
+    def test_invalid_pipe_names_rejected_at_boundary(self):
+        bad_names = [
+            r"\\evil-host\pipe\CE_MCP_Bridge_v99",
+            r"\\.\pipe\\",
+            r"\\.\pipe\..",
+            r"\\.\pipe\.",
+            r"\\.\pipe\foo\..\bar",
+            r"..\Windows\System32\cmd",
+            "foo/bar",
+            r"foo\bar",
+            "pipe with spaces",
+            "pipe\x00null",
+            "pipe\nnewline",
+            "pipe:colon",
+            "a" * (check_pipe.MAX_PIPE_SHORT_NAME_LEN + 1),
+            12345,
+        ]
+        with patch.dict(os.environ, {}, clear=True):
+            for bad in bad_names:
+                with self.subTest(bad=bad):
+                    with self.assertRaises(ValueError):
+                        check_pipe.normalize_pipe_name(bad)
+
+    def test_main_rejects_invalid_pipe_name_with_exit_2(self):
+        stderr = io.StringIO()
+        with patch("sys.stderr", stderr):
+            rc = check_pipe.main(["--pipe", r"\\evil-host\pipe\test", "--ping"])
+        self.assertEqual(rc, 2)
+        self.assertIn("Invalid pipe name", stderr.getvalue())
+
+
+class SecretHandlingTests(unittest.TestCase):
+    def test_cli_auth_token_option_is_rejected_with_migration_hint(self):
+        stderr = io.StringIO()
+        with patch("sys.stderr", stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                check_pipe.parse_args(["--auth-token", "synthetic-secret", "--ping"])
+        self.assertEqual(ctx.exception.code, 2)
+        msg = stderr.getvalue()
+        self.assertIn("CWE-214", msg)
+        self.assertIn("--auth-token-file", msg)
+        self.assertIn("--auth-token-stdin", msg)
+
+    def test_auth_token_loaded_from_file_and_stdin(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tok_path = Path(tmpdir) / "token.txt"
+            tok_path.write_text("synthetic-file-token\n", encoding="utf-8")
+            self.assertEqual(check_pipe.load_auth_token_from_file(str(tok_path)), "synthetic-file-token")
+
+            empty_path = Path(tmpdir) / "empty.txt"
+            empty_path.write_text("   \n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "empty"):
+                check_pipe.load_auth_token_from_file(str(empty_path))
+
+            multiline_path = Path(tmpdir) / "multi.txt"
+            multiline_path.write_text("line1\nline2\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "single-line"):
+                check_pipe.load_auth_token_from_file(str(multiline_path))
+
+        self.assertEqual(
+            check_pipe.load_auth_token_from_stdin(io.StringIO("synthetic-stdin-token\r\n")),
+            "synthetic-stdin-token",
+        )
+        with self.assertRaisesRegex(ValueError, "No auth token"):
+            check_pipe.load_auth_token_from_stdin(io.StringIO("   "))
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            check_pipe.load_auth_token_from_stdin(io.StringIO("x" * (check_pipe.MAX_AUTH_TOKEN_BYTES + 10)))
+
+    def test_auth_token_file_and_stdin_are_mutually_exclusive(self):
+        stderr = io.StringIO()
+        with patch("sys.stderr", stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                check_pipe.parse_args(["--auth-token-file", "tok.txt", "--auth-token-stdin"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_secret_redacted_in_repr_and_logs(self):
+        secret = "synthetic-top-secret-value"
+        client = check_pipe.PipeClient("test_pipe", auth_token=secret)
+        self.assertNotIn(secret, repr(client))
+        self.assertIn("auth_configured=True", repr(client))
+
+        stderr = io.StringIO()
+        with patch.object(server, "CE_AUTH_TOKEN", secret), patch("sys.stderr", stderr):
+            server.debug_log(f"Failure with token={secret}")
+        out = stderr.getvalue()
+        self.assertNotIn(secret, out)
+        self.assertIn("[REDACTED]", out)
+
+    def test_repeat_is_bounded(self):
+        args = check_pipe.parse_args(["--repeat", "999999"])
+        self.assertEqual(args.repeat, check_pipe.MAX_REPEAT_COUNT)
+        args_low = check_pipe.parse_args(["--repeat", "-5"])
+        self.assertEqual(args_low.repeat, 1)
+
+
+class PipeIdentityAndImpersonationTests(unittest.TestCase):
+    def test_connect_uses_anti_impersonation_flags(self):
+        client = check_pipe.PipeClient("CE_MCP_test_flags", connect_wait_ms=200)
+        fake_handle = object()
+        with patch.object(check_pipe.win32file, "CreateFile", return_value=fake_handle) as create_file:
+            self.assertTrue(client.connect())
+        flags = create_file.call_args[0][5]
+        self.assertEqual(flags, check_pipe._PIPE_OPEN_FLAGS)
+        self.assertTrue(flags & check_pipe.win32con.FILE_FLAG_OVERLAPPED)
+        self.assertTrue(flags & getattr(check_pipe.win32con, "SECURITY_SQOS_PRESENT", 0x00100000))
+
+    def test_verify_pipe_server_identity_rejects_mismatched_user_sid_and_closes(self):
+        client = check_pipe.PipeClient("CE_MCP_test_sid", connect_wait_ms=200, auth_token="synthetic-tok")
+        with patch.object(check_pipe.sys, "platform", "win32"), \
+             patch.object(check_pipe.win32file, "CreateFile", return_value=4242), \
+             patch.object(check_pipe.PipeClient, "_get_pipe_server_pid", return_value=7777), \
+             patch.object(check_pipe.PipeClient, "_get_process_user_sid", side_effect=["S-1-5-21-1000", "S-1-5-21-2000"]), \
+             patch.object(check_pipe.win32file, "CloseHandle") as close_handle, \
+             patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(client.connect())
+        self.assertIsNone(client.handle)
+        close_handle.assert_called_once_with(4242)
+        self.assertIn("different Windows account", client.last_connect_error)
+
+    def test_verify_pipe_server_identity_allows_same_user_and_expected_pid(self):
+        client = check_pipe.PipeClient("CE_MCP_test_ok", connect_wait_ms=200)
+        with patch.object(check_pipe.sys, "platform", "win32"), \
+             patch.object(check_pipe.win32file, "CreateFile", return_value=4242), \
+             patch.object(check_pipe.PipeClient, "_get_pipe_server_pid", return_value=7777), \
+             patch.object(check_pipe.PipeClient, "_get_process_user_sid", side_effect=["S-1-5-21-1000", "S-1-5-21-1000"]), \
+             patch.dict(os.environ, {"CE_MCP_EXPECTED_SERVER_PID": "7777"}, clear=True):
+            self.assertTrue(client.connect())
+        self.assertEqual(client.handle, 4242)
+
+    def test_verify_pipe_server_identity_rejects_pid_mismatch(self):
+        client = check_pipe.PipeClient("CE_MCP_test_pid", connect_wait_ms=200)
+        with patch.object(check_pipe.sys, "platform", "win32"), \
+             patch.object(check_pipe.win32file, "CreateFile", return_value=4242), \
+             patch.object(check_pipe.PipeClient, "_get_pipe_server_pid", return_value=8888), \
+             patch.object(check_pipe.win32file, "CloseHandle") as close_handle, \
+             patch.dict(os.environ, {"CE_MCP_EXPECTED_SERVER_PID": "7777"}, clear=True):
+            self.assertFalse(client.connect())
+        self.assertIsNone(client.handle)
+        close_handle.assert_called_once_with(4242)
+        self.assertIn("PID mismatch", client.last_connect_error)
+
+
+class LocalFileRootRestrictionTests(unittest.TestCase):
+    def test_mcp_file_tools_fail_closed_without_allowed_roots(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = Path(tmpdir) / "helper.lua"
+            script.write_text("return 1\n", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True), \
+                 patch.object(server.ce_client, "send_command") as send:
+                with self.assertRaises(PermissionError):
+                    server.evaluate_lua_file(str(script))
+                with self.assertRaises(PermissionError):
+                    server.auto_assemble_file(str(script))
+                send.assert_not_called()
+
+    def test_mcp_file_tools_allow_files_inside_root_and_reject_outside_or_symlink_escape(self):
+        with tempfile.TemporaryDirectory() as allowed_dir, tempfile.TemporaryDirectory() as outside_dir:
+            allowed_script = Path(allowed_dir) / "ok.lua"
+            allowed_script.write_text("return 42\n", encoding="utf-8")
+            outside_script = Path(outside_dir) / "secret.lua"
+            outside_script.write_text("return 99\n", encoding="utf-8")
+
+            link_path = Path(allowed_dir) / "escape.lua"
+            try:
+                link_path.symlink_to(outside_script)
+                has_symlink = True
+            except OSError:
+                has_symlink = False
+
+            with patch.dict(os.environ, {"CE_MCP_ALLOWED_FILE_ROOTS": allowed_dir}, clear=True), \
+                 patch.object(server.ce_client, "send_command", return_value={"success": True}) as send:
+                res = json.loads(server.evaluate_lua_file(str(allowed_script)))
+                self.assertTrue(res["success"])
+                send.assert_called_once()
+
+                with self.assertRaises(PermissionError):
+                    server.evaluate_lua_file(str(outside_script))
+
+                traversal = os.path.join(allowed_dir, "..", Path(outside_dir).name, "secret.lua")
+                with self.assertRaises(PermissionError):
+                    server.auto_assemble_file(traversal)
+
+                if has_symlink:
+                    with self.assertRaises(PermissionError):
+                        server.evaluate_lua_file(str(link_path))
+
+    def test_unc_device_and_nul_paths_rejected(self):
+        for bad in (r"\\server\share\script.lua", "//server/share/script.lua", r"\\.\COM1", "foo\x00bar.lua", "   "):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    check_pipe.validate_local_file_path(bad)
+
+
+class MalformedRequestBoundsTests(unittest.TestCase):
+    def test_python_pointer_offsets_write_string_and_breakpoint_bounds(self):
+        with patch.object(server.ce_client, "send_command", return_value={"success": True}) as send:
+            with self.assertRaises(ValueError):
+                server.read_pointer_chain("0x401000", [0] * (server.MAX_POINTER_CHAIN_DEPTH + 1))
+            with self.assertRaises(ValueError):
+                server.read_pointer("0x401000", [0] * (server.MAX_POINTER_CHAIN_DEPTH + 1))
+            with self.assertRaises(ValueError):
+                server.write_string("0x401000", "A" * (server.MAX_WRITE_STRING_BYTES + 1))
+            with self.assertRaises(ValueError):
+                server.set_breakpoint("0x401000", conditions=[{"kind": "register"}] * (server.MAX_BP_CONDITIONS + 1))
+            send.assert_not_called()
+
+            server.set_breakpoint("0x401000", stack_depth=999999, max_triggers=999999, max_hits=999999)
+            params = send.call_args.args[1]
+            self.assertEqual(params["stack_depth"], server.MAX_BP_STACK_DEPTH)
+            self.assertEqual(params["max_triggers"], 10000)
+            self.assertEqual(params["max_hits"], 500)
+
+
+@unittest.skipUnless(_HAS_LUPA, "lupa not installed")
+class LuaBridgeHardeningTests(unittest.TestCase):
+    @staticmethod
+    def _load_bridge(extra_globals=None):
+        rt = LuaRuntime(unpack_returned_tuples=True)
+        g = rt.globals()
+        g["getTickCount"] = lambda: 1000
+        g["getOpenedProcessID"] = lambda: 1234
+        g["targetIs64Bit"] = lambda: True
+        g["getAddressSafe"] = lambda s: int(s, 16) if isinstance(s, str) and s.startswith("0x") else None
+        g["createThread"] = lambda fn: types.SimpleNamespace(Terminated=True, terminate=lambda: None, destroy=lambda: None)
+        g["createTimer"] = lambda *args: None
+        g["print"] = lambda *args: None
+        if extra_globals:
+            for k, v in extra_globals.items():
+                g[k] = v
+        lua_src = (Path(MCP_SERVER_DIR) / "ce_mcp_bridge.lua").read_text(encoding="utf-8")
+        rt.execute(lua_src)
+        return rt
+
+    def test_lua_rejects_invalid_pipe_name_at_startup(self):
+        for bad in (r"..\evil", r"\\evil\pipe\x", "foo/bar", "", "a" * 248):
+            with self.subTest(bad=bad):
+                with self.assertRaises(Exception):
+                    self._load_bridge({"CE_MCP_PIPE_NAME": bad})
+
+    def test_lua_json_depth_and_malformed_request_bounds(self):
+        rt = self._load_bridge()
+        dispatch = rt.globals()["__CE_MCP_BRIDGE_DISPATCHER"]
+
+        # Deeply nested JSON returns -32700 Parse error cleanly instead of stack overflow
+        deep_json = "[" * 80 + "]" * 80
+        resp = json.loads(dispatch(deep_json))
+        self.assertEqual(resp["error"]["code"], -32700)
+
+        # Oversized method name rejected with -32600 and not echoed back
+        huge_method = "m" * 500
+        resp2 = json.loads(dispatch(json.dumps({"jsonrpc": "2.0", "id": 1, "method": huge_method, "params": {}})))
+        self.assertEqual(resp2["error"]["code"], -32600)
+        self.assertNotIn(huge_method, resp2["error"]["message"])
+
+        # Oversized/table id normalized to null
+        resp3 = json.loads(dispatch(json.dumps({"jsonrpc": "2.0", "id": {"huge": "obj"}, "method": "ping", "params": {}})))
+        self.assertIsNone(resp3.get("id"))
+
+        # Pointer chain > 64 offsets rejected
+        resp4 = json.loads(dispatch(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "read_pointer_chain", "params": {"base": "0x1000", "offsets": [0] * 65}})))
+        self.assertFalse(resp4["result"]["success"])
+        self.assertIn("exceeds maximum", resp4["result"]["error"])
+
+        # write_string > 65536 bytes rejected
+        resp5 = json.loads(dispatch(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "write_string", "params": {"address": "0x1000", "value": "A" * 65537}})))
+        self.assertFalse(resp5["result"]["success"])
+        self.assertIn("too large", resp5["result"]["error"])
+
+    def test_lua_auth_token_constant_time_and_different_lengths(self):
+        rt = self._load_bridge({"CE_MCP_AUTH_TOKEN": "synthetic-secret-1234"})
+        dispatch = rt.globals()["__CE_MCP_BRIDGE_DISPATCHER"]
+
+        for bad_tok in (None, "", "short", "synthetic-secret-123", "synthetic-secret-12345", "synthetic-secret-1235"):
+            req = {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}
+            if bad_tok is not None:
+                req["auth_token"] = bad_tok
+            resp = json.loads(dispatch(json.dumps(req)))
+            self.assertEqual(resp["error"]["code"], -32001)
+
+        ok_resp = json.loads(dispatch(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}, "auth_token": "synthetic-secret-1234"})))
+        self.assertTrue(ok_resp["result"]["success"])
+
+    def test_lua_pipe_worker_disconnects_on_unauthorized_request(self):
+        rt = LuaRuntime(unpack_returned_tuples=True)
+        g = rt.globals()
+        worker_fn_holder = {}
+        g["CE_MCP_AUTH_TOKEN"] = "synthetic-secret"
+        g["getTickCount"] = lambda: 1000
+        g["getOpenedProcessID"] = lambda: 1234
+        g["targetIs64Bit"] = lambda: True
+        g["getAddressSafe"] = lambda s: None
+        g["createTimer"] = lambda *args: None
+        g["print"] = lambda *args: None
+        g["sleep"] = lambda _ms: None
+
+        def capture_thread(fn):
+            worker_fn_holder["fn"] = fn
+            return types.SimpleNamespace(Terminated=False, terminate=lambda: None, destroy=lambda: None)
+
+        g["createThread"] = capture_thread
+        lua_src = (Path(MCP_SERVER_DIR) / "ce_mcp_bridge.lua").read_text(encoding="utf-8")
+        rt.execute(lua_src)
+
+        bad_req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}, "auth_token": "wrong"}).encode("utf-8")
+        good_req = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}, "auth_token": "synthetic-secret"}).encode("utf-8")
+        frames = [bad_req, good_req]
+        reads = {"count": 0}
+        written = []
+        disconnected = {"called": False}
+
+        thread_obj = types.SimpleNamespace(Terminated=False, synchronize=lambda cb: cb())
+
+        class FakePipe:
+            Connected = True
+
+            def acceptConnection(self):
+                pass
+
+            def readBytes(self, _n):
+                if reads["count"] >= len(frames):
+                    thread_obj.Terminated = True
+                    return None
+                frame = frames[reads["count"]]
+                b = struct.pack("<I", len(frame))
+                return rt.table_from([b[0], b[1], b[2], b[3]])
+
+            def readString(self, _n):
+                frame = frames[reads["count"]]
+                reads["count"] += 1
+                return frame.decode("utf-8")
+
+            def writeBytes(self, _b):
+                return 4
+
+            def writeString(self, s):
+                written.append(s)
+                return len(s)
+
+            def disconnect(self):
+                disconnected["called"] = True
+                thread_obj.Terminated = True
+
+            def destroy(self):
+                pass
+
+        g["createPipe"] = lambda *args: FakePipe()
+        worker_fn_holder["fn"](thread_obj)
+        self.assertTrue(disconnected["called"])
+        # Second frame must not be processed on the same connection after -32001
+        self.assertEqual(reads["count"], 1)
+        self.assertEqual(len(written), 1)
+        self.assertEqual(json.loads(written[0])["error"]["code"], -32001)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -9,12 +9,27 @@ local mfloor, mceil, mmin, mmax, mabs, mtype, HUGE = math.floor, math.ceil, math
 local sbyte, schar, sfind, sformat, sgsub, smatch, ssub, sunpack = string.byte, string.char, string.find, string.format, string.gsub, string.match, string.sub, string.unpack
 local tconcat, tunpack, tsort, tremove = table.concat, table.unpack, table.sort, table.remove
 
-local PIPE_NAME = _G.CE_MCP_PIPE_NAME or "CE_MCP_Bridge_v99"
+local function validatePipeName(raw)
+    if type(raw) ~= "string" then error("Invalid CE_MCP_PIPE_NAME: expected string") end
+    local trimmed = smatch(raw, "^%s*(.-)%s*$")
+    if trimmed == "" or #trimmed > 247 or trimmed == "." or trimmed == ".." or sfind(trimmed, "..", 1, true) or not smatch(trimmed, "^[A-Za-z0-9._-]+$") then
+        error("Invalid CE_MCP_PIPE_NAME: must match [A-Za-z0-9._-] (1..247 chars, no path traversal or slashes)")
+    end
+    return trimmed
+end
+
+local PIPE_NAME = validatePipeName((_G.CE_MCP_PIPE_NAME ~= nil) and _G.CE_MCP_PIPE_NAME or "CE_MCP_Bridge_v99")
 local VERSION = "11.7.0"
 local TRANSPORT_VERSION = 1
 local MAX_SCAN_BUDGET = 200000
 local MAX_BP_HITS = 500
 local MAX_BP_RESULTS = 100
+local MAX_BP_STACK_DEPTH = 256
+local MAX_POINTER_CHAIN_DEPTH = 64
+local MAX_WRITE_STRING_BYTES = 65536
+local MAX_JSON_DEPTH = 64
+local MAX_CONSECUTIVE_BAD_REQUESTS = 5
+local MAX_REQUEST_BYTES = mmin(100 * 1024 * 1024, mmax(65536, mfloor(tonumber(_G.CE_MCP_MAX_REQUEST_BYTES) or (32 * 1024 * 1024))))
 local IDLE_KICK_MS = tonumber(_G.CE_MCP_IDLE_KICK_MS) or 60000
 
 local function getAuthToken()
@@ -23,9 +38,13 @@ local function getAuthToken()
 end
 
 local function tokensEqual(a, b)
-    if type(a) ~= "string" or type(b) ~= "string" or #a ~= #b then return false end
-    local diff = 0
-    for i = 1, #a do diff = diff | (sbyte(a, i) ~ sbyte(b, i)) end
+    if type(a) ~= "string" or type(b) ~= "string" then return false end
+    local la, lb = #a, #b
+    local diff = la ~ lb
+    for i = 1, lb do
+        local ba = (i <= la) and sbyte(a, i) or 0
+        diff = diff | (ba ~ sbyte(b, i))
+    end
     return diff == 0
 end
 
@@ -217,7 +236,7 @@ local JSON_NULL = function() end
 local function captureStack(depth)
     local arch = getArchInfo()
     local stack, stackPtr, ptrSize = {}, arch.stackPtr, arch.ptrSize
-    depth = mfloor(tonumber(depth) or 0)
+    depth = clampInt(depth, 0, 0, MAX_BP_STACK_DEPTH)
     if not stackPtr or depth <= 0 then return stack end
     local anyReadable, ok, bytes = false, pcall(readBytes, stackPtr, depth * ptrSize, true)
     if ok and type(bytes) == "table" and #bytes >= ptrSize then
@@ -551,6 +570,7 @@ do
     local ltconcat, lmfloor, lmabs, lmtype, lhuge = table.concat, math.floor, math.abs, math.type, math.huge
 
     local ENC_ESC = { ["\\"] = "\\\\", ['"'] = '\\"', ["\b"] = "\\b", ["\f"] = "\\f", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
+    local MAX_JSON_DEPTH = 64
     for b = 0, 31 do local c = lschar(b); if not ENC_ESC[c] then ENC_ESC[c] = lsformat("\\u%04x", b) end end
     local DEC_ESC = { ["\\"] = "\\", ['"'] = '"', ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
     local SMALL_INT, SMALL_INT_C = {}, {}
@@ -571,7 +591,8 @@ do
         return '"' .. lsgsub(s, '[%z\1-\31\\"]', ENC_ESC) .. '"'
     end
 
-    local function encode_table(val, buf, bn, stack)
+    local function encode_table(val, buf, bn, stack, depth)
+        if depth > MAX_JSON_DEPTH then lerror("JSON nesting depth exceeded") end
         if stack[val] then lerror("circular reference") end
         local hasMt = lgetmetatable(val) ~= nil
         if (not hasMt) and lnext(val) == nil then bn = bn + 1; buf[bn] = "[]"; return bn end
@@ -608,7 +629,7 @@ do
             if s1 then bn = bn + 1; buf[bn] = s1
             else
                 local tv = ltype(v1)
-                if tv == "table" then bn = encode_table(v1, buf, bn, stack)
+                if tv == "table" then bn = encode_table(v1, buf, bn, stack, depth + 1)
                 elseif tv == "string" then bn = bn + 1; buf[bn] = encode_str(v1)
                 elseif tv == "number" then bn = bn + 1; buf[bn] = (lmtype(v1) == "integer") and ltostring(v1) or encode_float(v1)
                 elseif tv == "boolean" then bn = bn + 1; buf[bn] = v1 and "true" or "false"
@@ -622,7 +643,7 @@ do
                     bn = bn + 1; buf[bn] = sc
                 else
                     local tv = ltype(v)
-                    if tv == "table" then bn = bn + 1; buf[bn] = ","; bn = encode_table(v, buf, bn, stack)
+                    if tv == "table" then bn = bn + 1; buf[bn] = ","; bn = encode_table(v, buf, bn, stack, depth + 1)
                     elseif tv == "string" then buf[bn + 1] = ","; buf[bn + 2] = encode_str(v); bn = bn + 2
                     elseif tv == "number" then buf[bn + 1] = ","; buf[bn + 2] = (lmtype(v) == "integer") and ltostring(v) or encode_float(v); bn = bn + 2
                     elseif tv == "boolean" then bn = bn + 1; buf[bn] = v and ",true" or ",false"
@@ -657,7 +678,7 @@ do
             elseif tv == "number" then
                 bn = bn + 1; buf[bn] = (lmtype and lmtype(v) == "integer") and (SMALL_INT[v] or ltostring(v)) or encode_float(v)
             elseif tv == "table" then
-                bn = encode_table(v, buf, bn, stack)
+                bn = encode_table(v, buf, bn, stack, depth + 1)
             elseif tv == "boolean" then
                 bn = bn + 1; buf[bn] = v and "true" or "false"
             elseif tv == "nil" or tv == "function" or tv == "userdata" then
@@ -675,7 +696,7 @@ do
         local tv = ltype(val)
         if tv == "table" then
             local buf = {}
-            local bn = encode_table(val, buf, 0, {})
+            local bn = encode_table(val, buf, 0, {}, 1)
             return ltconcat(buf, nil, 1, bn)
         elseif tv == "string" then return encode_str(val)
         elseif tv == "number" then return (lmtype and lmtype(val) == "integer") and (SMALL_INT[val] or ltostring(val)) or encode_float(val)
@@ -752,7 +773,8 @@ do
 
     local decode_value
 
-    local function decode_array(str, pos, len)
+    local function decode_array(str, pos, len, depth)
+        if depth > MAX_JSON_DEPTH then return nil, "JSON nesting depth exceeded" end
         local arr, n, hasNull = {}, 0, false
         pos = pos + 1
         local b = lsbyte(str, pos)
@@ -760,7 +782,7 @@ do
         if b == 93 then return arr, pos + 1 end
         while true do
             local val
-            val, pos = decode_value(str, pos, len)
+            val, pos = decode_value(str, pos, len, depth + 1)
             if ltype(pos) ~= "number" then return nil, pos or "invalid array value" end
             n = n + 1
             if val == nil then hasNull = true else arr[n] = val end
@@ -775,7 +797,8 @@ do
         end
     end
 
-    local function decode_object(str, pos, len)
+    local function decode_object(str, pos, len, depth)
+        if depth > MAX_JSON_DEPTH then return nil, "JSON nesting depth exceeded" end
         local obj = {}
         pos = pos + 1
         local b = lsbyte(str, pos)
@@ -796,7 +819,7 @@ do
             if b ~= 58 then return nil, "expected ':'" end
             pos = pos + 1
             local val
-            val, pos = decode_value(str, pos, len)
+            val, pos = decode_value(str, pos, len, depth + 1)
             if ltype(pos) ~= "number" then return nil, pos or "invalid object value" end
             obj[key] = val
             b = lsbyte(str, pos)
@@ -811,8 +834,10 @@ do
 
     local function isAlpha(b) return b ~= nil and ((b >= 65 and b <= 90) or (b >= 97 and b <= 122)) end
 
-    decode_value = function(str, pos, len)
+    decode_value = function(str, pos, len, depth)
         pos = pos or 1
+        depth = depth or 1
+        if depth > MAX_JSON_DEPTH then return nil, "JSON nesting depth exceeded" end
         local b = lsbyte(str, pos)
         if b and b <= 32 then pos, b = skipws(str, pos, len) end
         if pos > len then return nil, "unexpected end of input" end
@@ -820,8 +845,8 @@ do
             local e = lsfind(str, '["\\]', pos + 1)
             if e and lsbyte(str, e) == 34 then return lssub(str, pos + 1, e - 1), e + 1 end
             return decode_string(str, pos)
-        elseif b == 123 then return decode_object(str, pos, len)
-        elseif b == 91 then return decode_array(str, pos, len)
+        elseif b == 123 then return decode_object(str, pos, len, depth)
+        elseif b == 91 then return decode_array(str, pos, len, depth)
         elseif (b >= 48 and b <= 57) or b == 45 then
             local _, e = lsfind(str, "^-?%d+%.?%d*[eE]?[+-]?%d*", pos)
             if not e then return nil, "invalid number" end
@@ -837,8 +862,8 @@ do
     decode = function(str, pos)
         if ltype(str) ~= "string" then return nil, "expected string" end
         local len = #str
-        if pos ~= nil then return decode_value(str, pos, len) end
-        local val, nextPos = decode_value(str, 1, len)
+        if pos ~= nil then return decode_value(str, pos, len, 1) end
+        local val, nextPos = decode_value(str, 1, len, 1)
         if ltype(nextPos) ~= "number" then return nil, nextPos end
         if skipws(str, nextPos, len) <= len then return nil, "trailing data" end
         return val, nextPos
@@ -942,6 +967,7 @@ local function parsePointerOffsets(offsets)
     if type(offsets) ~= "table" then return nil, "Invalid offsets: expected array" end
     local mt = getmetatable(offsets)
     local expectedLen, count, maxIdx = (mt and mt.__json_array_len) or #offsets, 0, 0
+    if expectedLen > MAX_POINTER_CHAIN_DEPTH then return nil, "Invalid offsets: length exceeds maximum of " .. MAX_POINTER_CHAIN_DEPTH end
     for k in pairs(offsets) do
         if type(k) ~= "number" or k < 1 or k % 1 ~= 0 then return nil, "Invalid offsets: expected dense array" end
         count = count + 1; if k > maxIdx then maxIdx = k end
@@ -1022,6 +1048,7 @@ function commandHandlers.write_string(params)
     local str, wide = params.value or params.string, params.wide or false
     if str == nil then return errResp("No string provided") end
     if type(str) ~= "string" then str = tostring(str) end
+    if #str > MAX_WRITE_STRING_BYTES then return errResp("String too large (max " .. MAX_WRITE_STRING_BYTES .. " bytes)") end
     local ok, writeOk = pcall(writeString, addr, str, wide)
     if not ok then return { success = false, error = "Write failed: " .. tostring(writeOk), address = toHex(addr) } end
     if writeOk == false then return { success = false, error = "Write failed at " .. toHex(addr), address = toHex(addr) } end
@@ -3708,11 +3735,13 @@ end
 local function dispatchRequest(jsonRequest)
     local ok, request = pcall(json.decode, jsonRequest)
     if not ok or type(request) ~= "table" then return encodeResponse({ jsonrpc = "2.0", error = { code = -32700, message = "Parse error" }, id = nil }, nil) end
-    local method, params, id, authToken = request.method, request.params or {}, request.id, getAuthToken()
+    local method, params, rawId, authToken = request.method, request.params or {}, request.id, getAuthToken()
+    local id = (type(rawId) == "number" or (type(rawId) == "string" and #rawId <= 128)) and rawId or nil
     if authToken ~= nil and not tokensEqual(request.auth_token, authToken) then return encodeResponse({ jsonrpc = "2.0", error = { code = -32001, message = "Unauthorized: missing or invalid auth_token" }, id = id }, id) end
+    if type(method) ~= "string" or method == "" or #method > 128 then return encodeResponse({ jsonrpc = "2.0", error = { code = -32600, message = "Invalid Request: method must be a non-empty string (max 128 chars)" }, id = id }, id) end
     if type(params) ~= "table" then return encodeResponse({ jsonrpc = "2.0", error = { code = -32602, message = "params must be an object" }, id = id }, id) end
     local handler = commandHandlers[method]
-    if not handler then return encodeResponse({ jsonrpc = "2.0", error = { code = -32601, message = "Method not found: " .. tostring(method) }, id = id }, id) end
+    if not handler then return encodeResponse({ jsonrpc = "2.0", error = { code = -32601, message = "Method not found: " .. ssub(method, 1, 128) }, id = id }, id) end
     local ok2, result = pcall(handler, params)
     if not ok2 then return encodeResponse({ jsonrpc = "2.0", error = { code = -32603, message = "Internal error: " .. tostring(result) }, id = id }, id) end
     return encodeResponse({ jsonrpc = "2.0", result = result, id = id }, id)
@@ -3741,11 +3770,12 @@ local function PipeWorker(thread)
         if (not okAccept) and (not thread.Terminated) then log("Thread: acceptConnection failed: " .. tostring(acceptErr)) end
         if pipe.Connected and not thread.Terminated and serverState.workerGeneration == generation then
             log("Client Connected"); serverState.connected = true
+            local consecutiveBad = 0
             while not thread.Terminated and pipe.Connected and serverState.workerGeneration == generation do
                 local ok, lenBytes = pcall(function() return pipe.readBytes(4) end)
                 if ok and lenBytes and #lenBytes == 4 then
                     local len = lenBytes[1] + (lenBytes[2] * 256) + (lenBytes[3] * 65536) + (lenBytes[4] * 16777216)
-                    if len > 0 and len < 100 * 1024 * 1024 then
+                    if len > 0 and len < MAX_REQUEST_BYTES then
                         local okPayload, payload = pcall(function() return pipe.readString(len) end)
                         if okPayload and payload and #payload == len then
                             local response = nil
@@ -3767,6 +3797,18 @@ local function PipeWorker(thread)
                                 serverState.workerWriting = false
                                 if (not okWB) or (not pipe.Connected) or type(bodyWritten) ~= "number" or bodyWritten < rLen then
                                     if not thread.Terminated then log("Thread: writeString failed (" .. tostring(bodyWritten) .. "), reconnecting client") end; break
+                                end
+                                if sfind(response, '"code":-32001', 1, true) then
+                                    if not thread.Terminated then log("Thread: disconnecting unauthorized client") end
+                                    break
+                                elseif sfind(response, '"code":-32700', 1, true) or sfind(response, '"code":-32600', 1, true) then
+                                    consecutiveBad = consecutiveBad + 1
+                                    if consecutiveBad >= MAX_CONSECUTIVE_BAD_REQUESTS then
+                                        if not thread.Terminated then log("Thread: disconnecting client after repeated malformed requests") end
+                                        break
+                                    end
+                                else
+                                    consecutiveBad = 0
                                 end
                             end
                         else if not thread.Terminated then log("Thread: readString failed, reconnecting client") end; break end
