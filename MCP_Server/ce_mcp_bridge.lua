@@ -933,15 +933,30 @@ function commandHandlers.get_process_info(params)
 end
 
 function commandHandlers.enum_modules(params)
-    local modules, result = fetchModules(getOpenedProcessID()), {}
+    local maxCount, offset = clampInt(params.max, 200, 1, 2000), clampInt(params.offset, 0, 0)
+    local modules, valid = fetchModules(getOpenedProcessID()), {}
     if modules and #modules > 0 then
         for i = 1, #modules do
             local m = modules[i]
-            if m then result[#result + 1] = { name = m.Name or "???", address = toHex(m.Address or 0), size = m.Size or 0, is_64bit = m.Is64Bit or false, path = m.PathToFile or "" } end
+            if m then valid[#valid + 1] = m end
         end
     end
-    if #result == 0 then return { success = true, modules = {}, count = 0, fallback_skipped = true, fallback_reason = "global MZ AOB scan disabled by 200000 scan budget" } end
-    return { success = true, modules = result, count = #result, fallback_used = false }
+    local totalModules = #valid
+    if totalModules == 0 then
+        return {
+            success = true, modules = {}, count = 0, total_modules = 0, offset = offset, truncated = false,
+            fallback_skipped = true, fallback_reason = "global MZ AOB scan disabled by 200000 scan budget",
+        }
+    end
+    local result, lastIdx = {}, mmin(totalModules, offset + maxCount)
+    for i = offset + 1, lastIdx do
+        local m = valid[i]
+        result[#result + 1] = { name = m.Name or "???", address = toHex(m.Address or 0), size = m.Size or 0, is_64bit = m.Is64Bit or false, path = m.PathToFile or "" }
+    end
+    return {
+        success = true, modules = result, count = #result, total_modules = totalModules,
+        offset = offset, truncated = (offset + #result) < totalModules, fallback_used = false,
+    }
 end
 
 function commandHandlers.get_symbol_address(params)
@@ -960,7 +975,7 @@ function commandHandlers.read_memory(params)
     if not bytes then return errResp("Failed to read at " .. toHex(addr)) end
     local n = #bytes
     local resp = { success = true, address = toHex(addr), size = n, data = formatBytesHex(bytes, 1, n) }
-    if params.include_bytes ~= false then resp.bytes = json.array(bytes) end
+    if params.include_bytes == true then resp.bytes = json.array(bytes) end
     return resp
 end
 
@@ -1215,6 +1230,7 @@ do
     end
 end
 
+local aobUtil = {}
 do
     local COMMON_ANCHOR_BYTES = { [0x00] = true, [0x90] = true, [0xCC] = true, [0xFF] = true }
 
@@ -1649,6 +1665,9 @@ do
         if not scan then return { success = false, error = scanErr, function_address = toHex(funcAddr), callers = {} } end
         return fillScanMeta({ success = true, function_address = toHex(funcAddr), count = #scan.results, callers = scan.results }, scan)
     end
+
+    aobUtil.parseAobPattern = parseAobPattern
+    aobUtil.scanAobRange = scanAobRange
 end
 
 -- ============================================================================
@@ -2467,20 +2486,26 @@ do
 
     function commandHandlers.get_breakpoint_hits(params)
         local _, ctxErr = bpUtil.ensureProcessContext(); if ctxErr then return errResp(ctxErr) end
-        local bpId, clear, hits = params.id, params.clear ~= false, nil
+        local bpId, clear = params.id, params.clear ~= false
+        local maxHits, offset = clampInt(params.max_hits, 200, 1, 2000), clampInt(params.offset, 0, 0)
+        local allHits
         if bpId then
-            hits = serverState.breakpoint_hits[bpId] or {}; if clear then serverState.breakpoint_hits[bpId] = {} end
+            allHits = serverState.breakpoint_hits[bpId] or {}; if clear then serverState.breakpoint_hits[bpId] = {} end
         else
-            hits = {}
+            allHits = {}
             for id, bucket in pairs(serverState.breakpoint_hits) do
-                for i = 1, #bucket do hits[#hits + 1] = bucket[i] end
+                for i = 1, #bucket do allHits[#allHits + 1] = bucket[i] end
                 if clear then serverState.breakpoint_hits[id] = {} end
             end
         end
+        local totalHits = #allHits
+        local hits, lastIdx = {}, mmin(totalHits, offset + maxHits)
+        for i = offset + 1, lastIdx do hits[#hits + 1] = allHits[i] end
         local activeBp, completedBp = bpId and serverState.breakpoints[bpId] or nil, bpId and serverState.breakpoint_results[bpId] or nil
         local s = activeBp or completedBp
         return {
-            success = true, count = #hits, hits = hits, active = activeBp ~= nil, retired_reason = completedBp and completedBp.retired_reason or nil,
+            success = true, count = #hits, total_hits = totalHits, offset = offset, truncated = (offset + #hits) < totalHits,
+            hits = hits, active = activeBp ~= nil, retired_reason = completedBp and completedBp.retired_reason or nil,
             process_id = s and s.process_id or nil, generation = s and s.generation or nil,
             trigger_count = s and (s.trigger_count or 0) or nil, matched_count = s and (s.matched_count or 0) or nil,
             callback_errors = s and (s.callback_errors or 0) or nil, remove_error = s and s.remove_error or nil,
@@ -3496,9 +3521,83 @@ function commandHandlers.evaluate_lua(params)
     if aborted then return { success = false, aborted = true, elapsed_ms = elapsedMs, error = "evaluate_lua aborted: bridge shutdown requested" } end
     if yielded then return { success = false, yielded = true, elapsed_ms = elapsedMs, error = "evaluate_lua code yielded via coroutine.yield(), which is not supported; return a value directly instead" } end
     if not ok then return { success = false, error = "Runtime error: " .. tostring(result), elapsed_ms = elapsedMs } end
-    local serialize, outRes = params.serialize_result or false, nil
-    if serialize then outRes = result elseif result ~= nil then outRes = tostring(result) end
-    return { success = true, result = outRes, result_type = type(result), serialized = serialize, elapsed_ms = elapsedMs }
+    local serialize = params.serialize_result or false
+    local maxResultBytes = clampInt(params.max_result_bytes, 65536, 1024, 1048576)
+    local outRes, truncated = nil, false
+    if serialize then
+        local budget, visited = maxResultBytes, {}
+        local function boundValue(val, depth)
+            local tv = type(val)
+            if tv == "nil" or tv == "boolean" or tv == "number" then
+                budget = budget - 12
+                return val
+            elseif tv == "string" then
+                local need = #val + 2
+                if need <= budget then
+                    budget = budget - need
+                    return val
+                end
+                truncated = true
+                local take = mmax(0, budget - 2)
+                budget = 0
+                return ssub(val, 1, take)
+            elseif tv == "table" then
+                if visited[val] then truncated = true; return "[circular]" end
+                if depth >= 16 then truncated = true; return "[max depth]" end
+                if budget <= 4 then truncated = true; return "[truncated]" end
+                visited[val] = true
+                budget = budget - 2
+                local out = {}
+                local nArr = #val
+                local isArr = (nArr > 0)
+                if isArr then
+                    for k in pairs(val) do
+                        if type(k) ~= "number" or k < 1 or k > nArr or k % 1 ~= 0 then isArr = false; break end
+                    end
+                end
+                if isArr then
+                    for i = 1, nArr do
+                        if budget <= 0 then truncated = true; break end
+                        budget = budget - 1
+                        out[i] = boundValue(val[i], depth + 1)
+                    end
+                else
+                    for k, v in pairs(val) do
+                        if budget <= 0 then truncated = true; break end
+                        local ks = tostring(k)
+                        budget = budget - (#ks + 4)
+                        if budget < 0 then truncated = true; break end
+                        out[k] = boundValue(v, depth + 1)
+                    end
+                end
+                visited[val] = nil
+                return out
+            else
+                local s = tostring(val)
+                if #s + 2 > budget then
+                    truncated = true
+                    local take = mmax(0, budget - 2)
+                    budget = 0
+                    return ssub(s, 1, take)
+                end
+                budget = budget - (#s + 2)
+                return s
+            end
+        end
+        outRes = boundValue(result, 0)
+    elseif result ~= nil then
+        local s = tostring(result)
+        if #s > maxResultBytes then
+            outRes = ssub(s, 1, maxResultBytes)
+            truncated = true
+        else
+            outRes = s
+        end
+    end
+    return {
+        success = true, result = outRes, result_type = type(result), serialized = serialize,
+        truncated = truncated, max_result_bytes = maxResultBytes, elapsed_ms = elapsedMs,
+    }
 end
 
 function commandHandlers.get_memory_regions(params)
@@ -3590,11 +3689,14 @@ end
 function commandHandlers.dissect_structure(params)
     local addr = resolveAddr(params.address); if not addr then return errResp("Invalid address") end
     local size = clampInt(params.size, 256, 1, 65536)
+    local maxElements, offset = clampInt(params.max_elements, 256, 1, 2000), clampInt(params.offset, 0, 0)
     local ok, struct = pcall(createStructure, "MCP_TempStruct"); if not ok or not struct then return errResp("Failed to create structure") end
-    local elements = {}
+    local elements, totalElements = {}, 0
     local okBody, bodyErr = pcall(function()
         struct.autoGuess(addr, 0, size)
-        for i = 0, (struct.Count or 0) - 1 do
+        totalElements = struct.Count or 0
+        local lastIdx = mmin(totalElements - 1, offset + maxElements - 1)
+        for i = offset, lastIdx do
             local elem = struct.Element[i]
             if elem then
                 local okV, val = pcall(function() return elem.getValue(addr) end); if not okV then val = nil end
@@ -3605,19 +3707,29 @@ function commandHandlers.dissect_structure(params)
     end)
     safeDestroy(struct)
     if not okBody then return { success = false, base_address = toHex(addr), error = "dissect_structure failed: " .. tostring(bodyErr) } end
-    return { success = true, base_address = toHex(addr), size_analyzed = size, element_count = #elements, elements = elements }
+    return {
+        success = true, base_address = toHex(addr), size_analyzed = size,
+        element_count = #elements, total_elements = totalElements, offset = offset,
+        truncated = (offset + #elements) < totalElements, elements = elements,
+    }
 end
 
 function commandHandlers.get_thread_list(params)
+    local maxThreads, offset = clampInt(params.max, 200, 1, 2000), clampInt(params.offset, 0, 0)
     local okCreate, list = pcall(createStringlist); if not okCreate or not list then return errResp("Failed to create string list: " .. tostring(list)) end
-    local threads = {}
+    local threads, totalThreads = {}, 0
     local okBody, bodyErr = pcall(function()
         getThreadlist(list)
-        for i = 0, (list.Count or 0) - 1 do local idHex = list[i]; threads[#threads + 1] = { id_hex = idHex, id_int = tonumber(idHex, 16) } end
+        totalThreads = list.Count or 0
+        local lastIdx = mmin(totalThreads - 1, offset + maxThreads - 1)
+        for i = offset, lastIdx do local idHex = list[i]; threads[#threads + 1] = { id_hex = idHex, id_int = tonumber(idHex, 16) } end
     end)
     safeDestroy(list)
     if not okBody then return errResp("get_thread_list failed: " .. tostring(bodyErr)) end
-    return { success = true, count = #threads, threads = threads }
+    return {
+        success = true, count = #threads, total_threads = totalThreads, offset = offset,
+        truncated = (offset + #threads) < totalThreads, threads = threads,
+    }
 end
 
 function commandHandlers.auto_assemble(params)
@@ -3674,11 +3786,140 @@ end
 
 function commandHandlers.generate_signature(params)
     local addr = resolveAddr(params.address); if not addr then return errResp("Invalid address") end
-    local ok, sig, offset = pcall(getUniqueAOB, addr)
-    if not ok then return { success = false, address = toHex(addr), error = "getUniqueAOB failed: " .. tostring(sig) } end
-    if not sig or sig == "" then return { success = false, address = toHex(addr), error = "Could not generate unique signature - pattern not unique enough" } end
-    local byteCount = 0; for _ in sig:gmatch("%S+") do byteCount = byteCount + 1 end
-    return { success = true, address = toHex(addr), signature = sig, offset_from_start = offset or 0, byte_count = byteCount, usage_hint = sformat("aob_scan('%s') then add offset %d to reach target", sig, offset or 0) }
+    if params.use_native == true then
+        local ok, sig, offset = pcall(getUniqueAOB, addr)
+        if not ok then return { success = false, address = toHex(addr), method = "native", error = "getUniqueAOB failed: " .. tostring(sig) } end
+        if not sig or sig == "" then return { success = false, address = toHex(addr), method = "native", error = "Could not generate unique signature - pattern not unique enough" } end
+        local byteCount = 0; for _ in sig:gmatch("%S+") do byteCount = byteCount + 1 end
+        return { success = true, address = toHex(addr), signature = sig, offset_from_start = offset or 0, byte_count = byteCount, method = "native", usage_hint = sformat("aob_scan('%s') then add offset %d to reach target", sig, offset or 0) }
+    end
+
+    local timeBudgetMs = clampInt(params.time_budget_ms, 3000, 100, 10000)
+    local maxBytes = clampInt(params.max_bytes, 64, 4, 256)
+    local minBytes = clampInt(params.min_bytes, 8, 4, 64)
+    local started = getTickCount()
+    local lastYield = started
+
+    -- Read up to maxBytes at target address (fall back to remaining page bytes if crossing into unmapped memory).
+    local okRead, targetBytes = pcall(readBytes, addr, maxBytes, true)
+    if not okRead or type(targetBytes) ~= "table" or #targetBytes < 4 then
+        local toPageEnd = 4096 - (addr % 4096)
+        local fallbackLen = mmin(maxBytes, toPageEnd)
+        if fallbackLen >= 4 and fallbackLen < maxBytes then
+            okRead, targetBytes = pcall(readBytes, addr, fallbackLen, true)
+        end
+    end
+    if not okRead or type(targetBytes) ~= "table" or #targetBytes < 4 then
+        return { success = false, address = toHex(addr), method = "budgeted", error = "Failed to read bytes at " .. toHex(addr) }
+    end
+    local availLen = #targetBytes
+    if minBytes > availLen then minBytes = availLen end
+
+    -- Scope uniqueness scan to the containing module (if any), else executable readable regions.
+    local scopeRegions = {}
+    local scopeName = nil
+    local modules = fetchModules(getOpenedProcessID())
+    local modBase, modEnd = nil, nil
+    if modules then
+        for i = 1, #modules do
+            local m = modules[i]
+            if m and m.Address and m.Size and m.Size > 0 then
+                local b, e = m.Address, m.Address + m.Size
+                if addr >= b and addr < e then
+                    modBase, modEnd, scopeName = b, e, m.Name
+                    break
+                end
+            end
+        end
+    end
+    local readable, regErr = regUtil.getSorted(false, true)
+    if readable and #readable > 0 then
+        for i = 1, #readable do
+            local r = readable[i]
+            local rb = r.BaseAddress or 0
+            local rs = r.RegionSize or 0
+            local re = rb + rs
+            if rs > 0 then
+                if modBase ~= nil then
+                    local s, e = mmax(rb, modBase), mmin(re, modEnd)
+                    if e > s then scopeRegions[#scopeRegions + 1] = { start = s, size = e - s, region_end = e } end
+                elseif regUtil.hasExec(r) or (addr >= rb and addr < re) then
+                    scopeRegions[#scopeRegions + 1] = { start = rb, size = rs, region_end = re }
+                end
+            end
+        end
+    end
+    if #scopeRegions == 0 and modBase ~= nil then
+        scopeRegions[1] = { start = modBase, size = modEnd - modBase, region_end = modEnd }
+    end
+    if #scopeRegions == 0 then
+        return { success = false, address = toHex(addr), method = "budgeted", error = regErr or "No readable memory regions available to verify signature uniqueness" }
+    end
+
+    -- Build ascending candidate lengths from minBytes up to availLen.
+    local lengths = {}
+    local cur = minBytes
+    while cur < availLen do
+        lengths[#lengths + 1] = cur
+        cur = (cur < 16) and (cur + 4) or (cur < 32 and (cur + 8) or (cur + 16))
+    end
+    if lengths[#lengths] ~= availLen then lengths[#lengths + 1] = availLen end
+
+    local timedOut, aborted = false, false
+    local bestSig, bestLen, bestMatches = nil, nil, nil
+    for li = 1, #lengths do
+        if serverState.shutdownRequested then aborted = true; break end
+        local elapsed = tickDiffMs(getTickCount(), started)
+        if elapsed >= timeBudgetMs then timedOut = true; break end
+        lastYield = maybePumpUi(lastYield, 25)
+
+        local candLen = lengths[li]
+        local sig = formatBytesHex(targetBytes, 1, candLen)
+        local stats = aobUtil.parseAobPattern(sig)
+        if stats then
+            local matches, scanTrunc = 0, false
+            for ri = 1, #scopeRegions do
+                if serverState.shutdownRequested then aborted = true; break end
+                local remBudget = timeBudgetMs - tickDiffMs(getTickCount(), started)
+                if remBudget <= 0 then timedOut = true; scanTrunc = true; break end
+                local reg = scopeRegions[ri]
+                local found, _, wTrunc = aobUtil.scanAobRange(reg.start, reg.size, stats, 2 - matches, remBudget, 1, reg.region_end)
+                matches = matches + #found
+                if wTrunc and matches < 2 then scanTrunc = true; timedOut = true; break end
+                if matches >= 2 then break end
+                lastYield = maybePumpUi(lastYield, 25)
+            end
+            if aborted then break end
+            bestSig, bestLen, bestMatches = sig, candLen, matches
+            if matches == 1 and not scanTrunc then
+                local totalElapsed = tickDiffMs(getTickCount(), started)
+                return {
+                    success = true, address = toHex(addr), signature = sig, offset_from_start = 0,
+                    byte_count = candLen, method = "budgeted", scope = scopeName or "executable_regions",
+                    elapsed_ms = totalElapsed, time_budget_ms = timeBudgetMs,
+                    usage_hint = sformat("aob_scan('%s') then add offset 0 to reach target", sig),
+                }
+            end
+            if timedOut then break end
+        end
+    end
+
+    local totalElapsed = tickDiffMs(getTickCount(), started)
+    if aborted then
+        return { success = false, address = toHex(addr), method = "budgeted", aborted = true, truncated = true, elapsed_ms = totalElapsed, error = "generate_signature aborted: bridge shutdown requested" }
+    end
+    if timedOut then
+        return {
+            success = false, address = toHex(addr), method = "budgeted", timed_out = true, truncated = true,
+            elapsed_ms = totalElapsed, time_budget_ms = timeBudgetMs, last_candidate = bestSig, last_byte_count = bestLen,
+            error = "generate_signature exceeded time_budget_ms (" .. tostring(timeBudgetMs) .. " ms) before proving uniqueness",
+        }
+    end
+    return {
+        success = false, address = toHex(addr), method = "budgeted", truncated = false,
+        elapsed_ms = totalElapsed, time_budget_ms = timeBudgetMs, last_candidate = bestSig, last_byte_count = bestLen, matches_found = bestMatches,
+        error = "Could not generate unique signature within " .. tostring(availLen) .. " bytes - pattern not unique enough",
+    }
 end
 
 -- ============================================================================
@@ -3765,12 +4006,16 @@ do
     function commandHandlers.stop_dbvm_watch(params)
         local _, watchKey, watchInfo, err = resolveActiveWatch(params, "No active watch found for this address")
         if err then return err end
+        local maxResults = clampInt(params.max_results, 1000, 1, 10000)
         local allEntries = {}
         if watchInfo.buffered_logs then for i = 1, #watchInfo.buffered_logs do allEntries[#allEntries + 1] = watchInfo.buffered_logs[i] end end
         local okLog, logs = pcall(dbvm_watch_retrievelog, watchInfo.id)
         if okLog and logs then for i = 1, #logs do allEntries[#allEntries + 1] = logs[i] end end
-        local results, disasmCache = {}, {}
-        for i = 1, #allEntries do
+        local totalEntries = #allEntries
+        local limit = mmin(totalEntries, maxResults)
+        local results, disasmCache, lastYield = {}, {}, getTickCount()
+        for i = 1, limit do
+            if (i & 63) == 0 then lastYield = maybePumpUi(lastYield, 25) end
             local entry, instr = allEntries[i], "???"
             if entry.RIP then
                 local cached = disasmCache[entry.RIP]
@@ -3782,7 +4027,8 @@ do
         pcall(dbvm_watch_disable, watchInfo.id); serverState.active_watches[watchKey] = nil
         return {
             success = true, virtual_address = watchKey, physical_address = toHex(watchInfo.physical), mode = watchInfo.mode,
-            hit_count = #results, duration_seconds = os.time() - (watchInfo.start_time or os.time()), hits = results,
+            hit_count = #results, total_entries = totalEntries, truncated = totalEntries > #results,
+            duration_seconds = os.time() - (watchInfo.start_time or os.time()), hits = results,
             note = #results > 0 and "Found instructions that accessed the memory" or "No accesses detected during monitoring",
         }
     end
@@ -3901,7 +4147,7 @@ local function PipeWorker(thread)
         if serverState.workerGeneration == generation and serverState.workerPipe == pipe then serverState.workerPipe = nil end
         local destroyedMap = serverState.destroyedPipes
         if not (destroyedMap and destroyedMap[pipe]) then pcall(function() pipe.disconnect() end); safeDestroy(pipe) else destroyedMap[pipe] = nil end
-        if not thread.Terminated and serverState.workerGeneration == generation then sleep(50) end
+        if not thread.Terminated and serverState.workerGeneration == generation then sleep(10) end
     end
     if serverState.workerGeneration == generation then serverState.workerDone = true end
     log("Worker Thread Terminated #" .. tostring(generation))

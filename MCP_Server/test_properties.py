@@ -3754,41 +3754,33 @@ class TestPythonClientProperties(unittest.TestCase):
                 x = case["x"]
                 b = case["bool_reject"]
                 with patch.object(server.ce_client, "send_command", return_value={"success": True}) as send:
-                    server.get_scan_results(max=x, offset=x, auto_init_limit=x, time_budget_ms=x)
-                    gp = send.call_args.args[1]
-                    assert 1 <= gp["max"] <= 10000
-                    assert gp["offset"] >= 0
-                    assert 0 <= gp["auto_init_limit"] <= 5000000
-                    assert 100 <= gp["time_budget_ms"] <= 10000
+                    def _check_bound(call_fn, lo, hi, allow_zero=False):
+                        in_range = (allow_zero and x == 0) or (x >= lo and (hi is None or x <= hi))
+                        send.reset_mock()
+                        if in_range:
+                            call_fn()
+                            send.assert_called_once()
+                        else:
+                            with self.assertRaises(ValueError):
+                                call_fn()
+                            send.assert_not_called()
 
-                    server.read_memory("0x401000", size=x)
-                    assert 1 <= send.call_args.args[1]["size"] <= 65536
+                    _check_bound(lambda: server.get_scan_results(max=x), 1, 10000)
+                    _check_bound(lambda: server.get_scan_results(offset=x), 0, None)
+                    _check_bound(lambda: server.get_scan_results(auto_init_limit=x), 0, 5000000)
+                    _check_bound(lambda: server.get_scan_results(time_budget_ms=x), 100, 10000)
+                    _check_bound(lambda: server.read_memory("0x401000", size=x), 1, 65536)
+                    _check_bound(lambda: server.find_function_boundaries("0x401000", max_search=x), 0, 1048576)
+                    _check_bound(lambda: server.start_dbvm_watch("0x401000", max_entries=x), 1, 100000)
+                    _check_bound(lambda: server.poll_dbvm_watch("0x401000", max_results=x), 1, 10000)
+                    _check_bound(lambda: server.scan_objects(mode="table", table_address="0x10000", limit=x), 1, 2000)
+                    _check_bound(lambda: server.scan_objects(mode="table", table_address="0x10000", max_entries=x), 1, 5000000)
+                    _check_bound(lambda: server.scan_objects(mode="table", table_address="0x10000", time_budget_ms=x), 100, 10000)
+                    _check_bound(lambda: server.scan_objects(mode="table", table_address="0x10000", max_windows=x), 1, 256)
+                    _check_bound(lambda: server.scan_objects(mode="table", table_address="0x10000", window_size=x), 4096, 4194304)
+                    _check_bound(lambda: server.evaluate_lua("return 1", time_budget_ms=x), 1, 300000, allow_zero=True)
 
-                    server.find_function_boundaries("0x401000", max_search=x)
-                    assert 0 <= send.call_args.args[1]["max_search"] <= 1048576
-
-                    server.start_dbvm_watch("0x401000", max_entries=x)
-                    assert 1 <= send.call_args.args[1]["max_entries"] <= 100000
-
-                    server.poll_dbvm_watch("0x401000", max_results=x)
-                    assert 1 <= send.call_args.args[1]["max_results"] <= 10000
-
-                    server.scan_objects(
-                        mode="table", table_address="0x10000",
-                        limit=x, max_entries=x, time_budget_ms=x,
-                        max_windows=x, window_size=x,
-                    )
-                    sp = send.call_args.args[1]
-                    assert 1 <= sp["limit"] <= 2000
-                    assert 1 <= sp["max_entries"] <= 5000000
-                    assert 100 <= sp["time_budget_ms"] <= 10000
-                    assert 1 <= sp["max_windows"] <= 256
-                    assert 4096 <= sp["window_size"] <= 4194304
-
-                    server.evaluate_lua("return 1", time_budget_ms=x)
-                    assert 0 <= send.call_args.args[1]["time_budget_ms"] <= 300000
-
-                    # P4: bool must be rejected across integer-clamped wrappers!
+                    # P4: bool must be rejected across integer-validated wrappers!
                     for bad_call in (
                         lambda: server.get_scan_results(offset=b),
                         lambda: server.scan_objects(mode="table", pointer_offset=b),
@@ -3949,8 +3941,8 @@ class TestPythonClientProperties(unittest.TestCase):
                             with self.assertRaises(ConnectionError):
                                 c.send_command("ping", max_retries=1)
                         elif case["is_error"]:
-                            res = c.send_command("ping", max_retries=1)
-                            assert res["success"] is False, (case, res)
+                            with self.assertRaises(server.CEBridgeError):
+                                c.send_command("ping", max_retries=1)
                         else:
                             assert c.send_command("ping", max_retries=1) == {"success": True}
                 return

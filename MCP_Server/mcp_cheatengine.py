@@ -77,11 +77,13 @@ if sys.platform == "win32":
 _mcp_stdout = sys.stdout
 sys.stdout = sys.stderr
 
-import json, struct, threading, time, traceback
+import asyncio, json, struct, threading, time, traceback, weakref
+from collections import deque
 from collections.abc import Sequence
 from contextlib import contextmanager
 from functools import partial, wraps
 from pathlib import Path
+from typing import Annotated, Any, Literal, TypedDict
 import anyio
 
 try:
@@ -96,7 +98,7 @@ try:
     win32file, win32pipe, win32con = _pipe.win32file, _pipe.win32pipe, _pipe.win32con
     win32event, win32api, pywintypes = _pipe.win32event, _pipe.win32api, _pipe.pywintypes
     from mcp.server.fastmcp import FastMCP
-    from pydantic import StrictInt
+    from pydantic import Field, StrictInt
 
     if sys.platform == "win32":
         import mcp.server.fastmcp.server as fastmcp_server
@@ -109,8 +111,18 @@ sys.stdout = _mcp_stdout
 
 _ENCODE_JSON, _INT_TYPE_SET, _EMPTY = _pipe._ENCODE_JSON, {int}, inspect.Parameter.empty
 _VALID_ALIGNMENTS = frozenset((1, 2, 4, 8, 16))
+_VALID_DATA_BP_SIZES = frozenset((1, 2, 4, 8))
 DEFAULT_PIPE_NAME, _normalize_pipe_name = _pipe.DEFAULT_PIPE_NAME, _pipe.normalize_pipe_name
 ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY = _pipe.ERROR_FILE_NOT_FOUND, _pipe.ERROR_PIPE_BUSY
+
+
+class CEBridgeError(RuntimeError):
+    """Error returned by the Cheat Engine bridge (JSON-RPC error or tool failure)."""
+
+    def __init__(self, message: str, *, error_code: Any = None, error_data: Any = None):
+        super().__init__(message)
+        self.error_code = error_code
+        self.error_data = error_data
 
 
 def debug_log(msg):
@@ -119,7 +131,10 @@ def debug_log(msg):
 
 
 def format_result(result):
-    """Format CE Bridge result as a compact JSON string for AI consumption."""
+    """Format CE Bridge result as a compact JSON string, raising CEBridgeError on tool failure."""
+    if isinstance(result, dict) and result.get("success") is False:
+        msg = result.get("error") or result.get("message") or "Cheat Engine command failed"
+        raise CEBridgeError(str(msg), error_code=result.get("error_code"), error_data=result)
     return result if isinstance(result, str) else _ENCODE_JSON(result)
 
 
@@ -149,7 +164,7 @@ MAX_REQUEST_BYTES, MAX_WRITE_MEMORY_BYTES, MAX_WRITE_STRING_BYTES = _pipe.MAX_RE
 MAX_POINTER_CHAIN_DEPTH, MAX_BP_STACK_DEPTH, MAX_BP_CONDITIONS = 64, 64, 32
 MAX_RESPONSE_BYTES = max(1024 * 1024, _read_int_env("CE_MCP_MAX_RESPONSE_BYTES", 64 * 1024 * 1024))
 MAX_LOCAL_FILE_BYTES = max(1024 * 1024, _read_int_env("CE_MCP_MAX_LOCAL_FILE_BYTES", 16 * 1024 * 1024))
-CE_IDLE_DISCONNECT_MS = _read_int_env("CE_MCP_IDLE_DISCONNECT_MS", 3000)
+CE_IDLE_DISCONNECT_MS = _read_int_env("CE_MCP_IDLE_DISCONNECT_MS", 30000)
 CE_PIPE_MISSING_GRACE_MS = max(0, _read_int_env("CE_MCP_PIPE_MISSING_GRACE_MS", 1000))
 RETRY_SAFE_METHODS = frozenset(
     "ping status get_status get_process_info enum_modules get_thread_list get_symbol_address "
@@ -162,15 +177,76 @@ RETRY_SAFE_METHODS = frozenset(
 )
 
 
-def _clamp_int(value, low: int, high: int | None = None) -> int:
-    if type(value) is not int:
-        if isinstance(value, bool):
-            raise ValueError(f"Expected integer, got bool: {value!r}")
-        value = int(value)
-    return low if value < low else (high if high is not None and value > high else value)
+# --- STRUCTURED PARAMETER SCHEMAS ---
+ReadIntegerType = Literal["byte", "word", "dword", "qword", "float", "double"]
+WriteIntegerType = Literal["byte", "word", "2bytes", "dword", "4bytes", "qword", "8bytes", "float", "double"]
+DbvmWatchMode = Literal["r", "w", "x", "rw"]
+ScanAllType = Literal["byte", "word", "dword", "qword", "float", "double", "string"]
+NextScanType = Literal["exact", "increased", "decreased", "changed", "unchanged", "bigger", "smaller", "between"]
+MemScanVarType = Literal[
+    "byte", "word", "2bytes", "dword", "4bytes", "qword", "8bytes",
+    "float", "single", "double", "string", "wstring", "unicode", "aob", "bytearray", "pointer",
+]
+MemScanOption = Literal["exact", "unknown", "bigger", "smaller", "between"]
+ScanObjectsMode = Literal["table", "chunked_table", "foundlist", "addresses", "memory"]
+DataBreakpointAccess = Literal["r", "w", "rw"]
+AlignmentValue = Literal[1, 2, 4, 8, 16]
 
 
-_clamp_min_int = _clamp_int
+class ScanObjectFilter(TypedDict, total=False):
+    offset: Annotated[int, Field(description="Signed byte offset from the candidate object address.")]
+    type: Annotated[
+        Literal["byte", "int8", "word", "int16", "dword", "int32", "qword", "int64", "pointer", "float", "double", "string", "wstring"],
+        Field(description="Field data type to read at offset."),
+    ]
+    op: Annotated[
+        Literal["eq", "ne", "lt", "le", "gt", "ge", "between", "in", "mask_eq", "contains", "prefix", "valid_ptr"],
+        Field(description="Comparison operator."),
+    ]
+    value: Annotated[int | float | str, Field(description="Comparison target value (or lower bound for 'between').")]
+    value2: Annotated[int | float, Field(description="Upper bound for 'between' operator.")]
+    min: Annotated[int | float, Field(description="Alias for lower bound in 'between' operator.")]
+    max: Annotated[int | float, Field(description="Alias for upper bound in 'between' operator.")]
+    values: Annotated[list[int | float | str], Field(max_length=4096, description="Allowed values for 'in' operator.")]
+    mask: Annotated[int | str, Field(description="Bitmask for 'mask_eq' operator.")]
+    case_sensitive: Annotated[bool, Field(description="Whether string/wstring comparisons are case-sensitive.")]
+    max_length: Annotated[int, Field(ge=1, le=4096, description="Maximum characters to read for string/wstring filters.")]
+
+
+class ScanObjectExtract(TypedDict, total=False):
+    name: Annotated[str, Field(description="Output field name for the extracted value.")]
+    offset: Annotated[int, Field(description="Signed byte offset from the matched object address.")]
+    type: Annotated[
+        Literal["byte", "int8", "word", "int16", "dword", "int32", "qword", "int64", "pointer", "float", "double", "string", "wstring"],
+        Field(description="Field data type to extract."),
+    ]
+    max_length: Annotated[int, Field(ge=1, le=4096, description="Maximum characters to read for string/wstring fields.")]
+
+
+class BreakpointCondition(TypedDict, total=False):
+    kind: Annotated[Literal["register", "memory"], Field(description="Condition target kind ('register' or 'memory').")]
+    register: Annotated[str, Field(description="CPU register name (e.g. 'RAX', 'R8', 'RDX').")]
+    base_register: Annotated[str, Field(description="Base CPU register for memory-kind conditions.")]
+    address: Annotated[str | int, Field(description="Absolute memory address for memory-kind conditions.")]
+    offset: Annotated[int, Field(description="Signed byte offset added to base_register or address.")]
+    size: Annotated[Literal[1, 2, 4, 8], Field(description="Memory read width in bytes (1, 2, 4, or 8).")]
+    operator: Annotated[Literal["eq", "ne", "lt", "le", "gt", "ge", "in", "mask_eq"], Field(description="Comparison operator.")]
+    value: Annotated[int | str, Field(description="Expected numeric or hex comparison value.")]
+    equals: Annotated[int | str, Field(description="Alias for value.")]
+    values: Annotated[list[int | str], Field(max_length=256, description="Allowed values for 'in' operator.")]
+    mask: Annotated[int | str, Field(description="Bitmask for 'mask_eq' operator.")]
+
+
+def _validate_int_range(value, name: str, low: int, high: int | None = None, *, allow_zero: bool = False) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    if allow_zero and value == 0:
+        return 0
+    if value < low or (high is not None and value > high):
+        bound = f"[{low}, {high}]" if high is not None else f">= {low}"
+        zero_note = " or 0" if allow_zero else ""
+        raise ValueError(f"{name} must be {bound}{zero_note}, got {value}")
+    return value
 
 
 def _validate_alignment(alignment: int | None, allow_none: bool = True) -> int | None:
@@ -187,11 +263,14 @@ def _validate_alignment(alignment: int | None, allow_none: bool = True) -> int |
     return alignment
 
 
-def _clamp_scan_budget(value, default=MAX_SCAN_BUDGET):
-    try:
-        return _clamp_int(value, 1, MAX_SCAN_BUDGET)
-    except (TypeError, ValueError):
-        return default
+def _validate_scan_budget(value, name: str = "max_scan", *, allow_zero: bool = False) -> int:
+    return _validate_int_range(value, name, 1, MAX_SCAN_BUDGET, allow_zero=allow_zero)
+
+
+def _validate_data_bp_size(size: int) -> int:
+    if isinstance(size, bool) or not isinstance(size, int) or size not in _VALID_DATA_BP_SIZES:
+        raise ValueError(f"size must be one of 1, 2, 4, 8, got {size!r}")
+    return size
 
 
 def _validate_write_bytes(data) -> list[int]:
@@ -257,8 +336,46 @@ def _attach_source_metadata(result, source_path: str, source_encoding: str, sour
     return payload
 
 
+class _AsyncFifoGate:
+    """Cooperative FIFO queue in the event loop so queued calls do not tie up worker threads."""
+
+    def __init__(self):
+        self._busy = False
+        self._waiters: deque[anyio.Event] = deque()
+
+    async def acquire(self, wait_s: float) -> None:
+        if not self._busy and not self._waiters:
+            self._busy = True
+            return
+        if wait_s <= 0:
+            raise ConnectionError("CE pipe is busy with another command; this request was not sent")
+        ev = anyio.Event()
+        self._waiters.append(ev)
+        try:
+            with anyio.fail_after(wait_s):
+                await ev.wait()
+        except TimeoutError:
+            try:
+                self._waiters.remove(ev)
+            except ValueError:
+                self.release()
+            raise ConnectionError("CE pipe is busy with another command; this request was not sent") from None
+        except BaseException:
+            try:
+                self._waiters.remove(ev)
+            except ValueError:
+                self.release()
+            raise
+
+    def release(self) -> None:
+        if self._waiters:
+            self._waiters.popleft().set()
+        else:
+            self._busy = False
+
+
 class CEBridgeClient(_pipe.PipeClient):
-    """Thread-safe CE pipe client with idle auto-release, inheriting check_pipe.PipeClient."""
+    """Thread-safe CE pipe client with cooperative async queuing and idle auto-release."""
 
     def __init__(self):
         super().__init__(timeout_ms=CE_READ_TIMEOUT_MS)
@@ -266,11 +383,33 @@ class CEBridgeClient(_pipe.PipeClient):
         self._last_used = 0.0
         self._idle_deadline = self._idle_thread = None
         self._idle_cond = threading.Condition()
+        self._async_gates: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
-    def connect(self, *, deadline=None):
+    def _get_async_gate(self) -> _AsyncFifoGate:
+        try:
+            loop_key = asyncio.get_running_loop()
+        except RuntimeError:
+            loop_key = anyio.lowlevel.current_token()
+        gate = self._async_gates.get(loop_key)
+        if gate is None:
+            gate = _AsyncFifoGate()
+            self._async_gates[loop_key] = gate
+        return gate
+
+    async def run_serialized_async(self, fn, *, lock_timeout_ms: int | None = None):
+        wait_ms = CE_LOCK_TIMEOUT_MS if lock_timeout_ms is None else min(CE_LOCK_TIMEOUT_MS, max(1, int(lock_timeout_ms)))
+        gate = self._get_async_gate()
+        await gate.acquire(wait_ms / 1000.0)
+        try:
+            return await anyio.to_thread.run_sync(fn)
+        finally:
+            gate.release()
+
+    def connect(self, *, deadline=None, cancel_event=None):
         return super().connect(
             deadline=deadline, pipe_name=PIPE_NAME, connect_wait_ms=CE_CONNECT_WAIT_MS * CE_CONNECT_RETRIES,
             missing_grace_ms=CE_PIPE_MISSING_GRACE_MS, retry_delay_ms=max(CE_CONNECT_RETRY_DELAY_MS, 50),
+            cancel_event=cancel_event,
         )
 
     def _ensure_idle_reaper_locked(self):
@@ -377,8 +516,12 @@ class CEBridgeClient(_pipe.PipeClient):
                     if has_error:
                         err_obj = response["error"]
                         if isinstance(err_obj, dict):
-                            return {"success": False, "error": err_obj.get("message", "Unknown CE error"), "error_code": err_obj.get("code"), "error_data": err_obj.get("data")}
-                        return {"success": False, "error": str(err_obj)}
+                            raise CEBridgeError(
+                                str(err_obj.get("message", "Unknown CE error")),
+                                error_code=err_obj.get("code"),
+                                error_data=err_obj.get("data"),
+                            )
+                        raise CEBridgeError(str(err_obj))
                     return response["result"] if "result" in response else response
                 except (pywintypes.error, TimeoutError, ConnectionError) as e:
                     self.close()
@@ -397,18 +540,29 @@ mcp = FastMCP(MCP_SERVER_NAME)
 
 
 def threaded_tool():
-    """Run blocking Win32 pipe I/O off FastMCP's event loop while preserving tool signatures."""
+    """Run blocking Win32 pipe I/O off FastMCP's event loop with cooperative FIFO queuing."""
     def register(fn):
         @wraps(fn)
         async def run(*args, **kwargs):
-            return await anyio.to_thread.run_sync(partial(fn, *args, **kwargs))
+            lock_timeout_ms = kwargs.get("timeout_ms")
+            if isinstance(lock_timeout_ms, bool) or not isinstance(lock_timeout_ms, int):
+                lock_timeout_ms = None
+            if fn.__name__ == "disconnect":
+                lock_timeout_ms = min(CE_LOCK_TIMEOUT_MS, 1000)
+            elif fn.__name__ in ("set_breakpoint", "set_data_breakpoint"):
+                lock_timeout_ms = CE_BREAKPOINT_TIMEOUT_MS
+            return await ce_client.run_serialized_async(partial(fn, *args, **kwargs), lock_timeout_ms=lock_timeout_ms)
         mcp.add_tool(run)
         return fn
     return register
 
 
+def _p(name: str, typ: Any, desc: str, default: Any = _EMPTY, bounds: Any = None, *, omit_falsy: bool = False, field_kw: dict[str, Any] | None = None):
+    return (name, typ, default, bounds, omit_falsy, desc, field_kw or {})
+
+
 def _reg_simple(name: str, doc: str, specs=(), *, max_retries: int | None = None, timeout_clamp: tuple[int, int] | None = None):
-    """Register a forwarding/clamping MCP tool with exact Python signature & FastMCP schema."""
+    """Register a forwarding/validating MCP tool with exact Python signature & FastMCP JSON Schema."""
     send_kw = {} if max_retries is None else {"max_retries": max_retries}
     if not specs:
         def tool_fn() -> str:
@@ -417,12 +571,18 @@ def _reg_simple(name: str, doc: str, specs=(), *, max_retries: int | None = None
     else:
         sig_params, ann, items = [], {"return": str}, []
         for idx, s in enumerate(specs):
-            pn, pt = s[0], s[1]
-            d = s[2] if len(s) > 2 else _EMPTY
-            c = s[3] if len(s) > 3 else None
-            omit_falsy = s[4] if len(s) > 4 else False
-            sig_params.append(inspect.Parameter(pn, inspect.Parameter.POSITIONAL_OR_KEYWORD, default=d, annotation=pt))
-            ann[pn] = pt
+            pn, pt, d, c, omit_falsy, desc, fkw = s
+            field_args: dict[str, Any] = {"description": desc, **fkw}
+            if type(c) is tuple:
+                field_args.setdefault("ge", c[0])
+                if c[1] is not None:
+                    field_args.setdefault("le", c[1])
+            elif timeout_clamp is not None and pn == "timeout_ms":
+                field_args.setdefault("ge", timeout_clamp[0])
+                field_args.setdefault("le", timeout_clamp[1])
+            annotated_pt = Annotated[pt, Field(**field_args)]
+            sig_params.append(inspect.Parameter(pn, inspect.Parameter.POSITIONAL_OR_KEYWORD, default=d, annotation=annotated_pt))
+            ann[pn] = annotated_pt
             items.append((idx, pn, d, c, omit_falsy))
         items_t = tuple(items)
         param_names = frozenset(pn for _, pn, _, _, _ in items_t)
@@ -448,11 +608,11 @@ def _reg_simple(name: str, doc: str, specs=(), *, max_retries: int | None = None
                 if c is bool:
                     v = bool(v)
                 elif type(c) is tuple:
-                    v = _clamp_int(v, c[0], c[1])
+                    v = _validate_int_range(v, k, c[0], c[1])
                 elif c is not None:
                     v = c(v)
                 if timeout_clamp is not None and k == "timeout_ms":
-                    call_kw = {**send_kw, "timeout_ms": _clamp_int(v, timeout_clamp[0], timeout_clamp[1])}
+                    call_kw = {**send_kw, "timeout_ms": _validate_int_range(v, k, timeout_clamp[0], timeout_clamp[1])}
                 elif not (omit_falsy and not v):
                     payload[k] = v
             if used_kw != len(kwargs):
@@ -467,41 +627,285 @@ def _reg_simple(name: str, doc: str, specs=(), *, max_retries: int | None = None
     globals()[name] = threaded_tool()(tool_fn)
 
 
-# --- DECLARATIVE FORWARDING & CLAMPING TOOLS (35 tools) ---
+# --- DECLARATIVE FORWARDING & VALIDATING TOOLS (35 tools) ---
 for _name, _doc, _specs, _kw in (
-    ("get_process_info", "Get current process ID, name, modules count and architecture. Set refresh_symbols=True only to reload symbols.", (("refresh_symbols", bool, False, bool),), {}),
-    ("enum_modules", "List all loaded modules (DLLs) with their base addresses and sizes.", (), {}),
-    ("get_thread_list", "Get list of threads in the attached process.", (), {}),
-    ("get_symbol_address", "Resolve a symbol name (e.g., 'Engine.GameEngine') to an address.", (("symbol", str),), {}),
-    ("get_address_info", "Get symbolic name and module info for an address (Reverse of get_symbol_address).", (("address", str), ("include_modules", bool, True), ("include_symbols", bool, True), ("include_sections", bool, False)), {}),
-    ("get_rtti_classname", "Try to identify the class name of an object at address using Run-Time Type Information.", (("address", str),), {}),
-    ("read_memory", "Read raw bytes from memory. Set include_bytes=False for hex string only.", (("address", str), ("size", int, 256, (1, 65536)), ("include_bytes", bool, True, bool)), {}),
-    ("read_integer", "Read a number from memory. Types: byte, word, dword, qword, float, double.", (("address", str), ("type", str, "dword")), {}),
-    ("read_string", "Read a string from memory (ASCII or Wide/UTF-16).", (("address", str), ("max_length", int, 256, (1, 65536)), ("wide", bool, False)), {}),
-    ("read_pointer_chain", "Follow a multi-level pointer chain and return analysis of every step.", (("base", str), ("offsets", list[int], _EMPTY, _validate_pointer_offsets)), {}),
-    ("checksum_memory", "Calculate MD5 checksum of a memory region to detect changes.", (("address", str), ("size", int, _EMPTY, (1, 16777216))), {}),
-    ("get_scan_results", "Get paginated results from the last 'scan_all' or 'start_mem_scan' under time_budget_ms. Narrow with next_scan or pass force_initialize=True if matches exceed auto_init_limit.", (("max", int, 100, (1, 10000)), ("offset", int, 0, (0, None)), ("force_initialize", bool, False, bool), ("auto_init_limit", int, 500000, (0, 5000000)), ("time_budget_ms", int, 3000, (100, 10000))), {}),
-    ("poll_mem_scan", "Poll the background MemScan started by start_mem_scan ('running', 'done', or 'idle').", (("wait_ms", int, 0, (0, 10000)), ("force_initialize", bool, False, bool), ("auto_init_limit", int, 500000, (0, 5000000)), ("timeout_ms", int, 30000)), {"max_retries": 1, "timeout_clamp": (1000, 60000)}),
+    (
+        "get_process_info",
+        "Get current process ID, name, modules count and architecture. Set refresh_symbols=True only to reload symbols.",
+        (_p("refresh_symbols", bool, "Reinitialize CE symbol handler before querying process info.", False, bool),),
+        {},
+    ),
+    (
+        "enum_modules",
+        "List loaded modules (DLLs) with their base addresses and sizes (paginated).",
+        (
+            _p("max", int, "Maximum number of modules to return.", 200, (1, 2000)),
+            _p("offset", int, "Zero-based starting module index for pagination.", 0, (0, None)),
+        ),
+        {},
+    ),
+    (
+        "get_thread_list",
+        "Get list of threads in the attached process (paginated).",
+        (
+            _p("max", int, "Maximum number of threads to return.", 200, (1, 2000)),
+            _p("offset", int, "Zero-based starting thread index for pagination.", 0, (0, None)),
+        ),
+        {},
+    ),
+    (
+        "get_symbol_address",
+        "Resolve a symbol name (e.g., 'Engine.GameEngine') to an address.",
+        (_p("symbol", str, "Symbol or module expression to resolve (e.g. 'game.exe+0x1000')."),),
+        {},
+    ),
+    (
+        "get_address_info",
+        "Get symbolic name and module info for an address (Reverse of get_symbol_address).",
+        (
+            _p("address", str, "Target memory address (hex string or CE symbol expression)."),
+            _p("include_modules", bool, "Include module name resolution.", True),
+            _p("include_symbols", bool, "Include debug/export symbol resolution.", True),
+            _p("include_sections", bool, "Include PE section names.", False),
+        ),
+        {},
+    ),
+    (
+        "get_rtti_classname",
+        "Try to identify the class name of an object at address using Run-Time Type Information.",
+        (_p("address", str, "Object address to inspect for RTTI metadata."),),
+        {},
+    ),
+    (
+        "read_memory",
+        "Read raw bytes from memory as a hex string. Set include_bytes=True to also return an integer byte array.",
+        (
+            _p("address", str, "Starting memory address (hex string or CE symbol expression)."),
+            _p("size", int, "Number of bytes to read.", 256, (1, 65536)),
+            _p("include_bytes", bool, "Also include an integer byte array alongside hex 'data'.", False, bool),
+        ),
+        {},
+    ),
+    (
+        "read_integer",
+        "Read a number from memory. Types: byte, word, dword, qword, float, double.",
+        (
+            _p("address", str, "Memory address to read from."),
+            _p("type", ReadIntegerType, "Numeric value type to read.", "dword"),
+        ),
+        {},
+    ),
+    (
+        "read_string",
+        "Read a string from memory (ASCII or Wide/UTF-16).",
+        (
+            _p("address", str, "Memory address of the string."),
+            _p("max_length", int, "Maximum number of characters to read.", 256, (1, 65536)),
+            _p("wide", bool, "Read UTF-16LE wide string instead of ASCII/UTF-8.", False),
+        ),
+        {},
+    ),
+    (
+        "read_pointer_chain",
+        "Follow a multi-level pointer chain and return analysis of every step.",
+        (
+            _p("base", str, "Base address where the pointer chain starts."),
+            _p("offsets", list[int], "Ordered list of signed byte offsets to dereference.", _EMPTY, _validate_pointer_offsets, field_kw={"max_length": MAX_POINTER_CHAIN_DEPTH}),
+        ),
+        {},
+    ),
+    (
+        "checksum_memory",
+        "Calculate MD5 checksum of a memory region to detect changes.",
+        (
+            _p("address", str, "Starting address of the memory region."),
+            _p("size", int, "Number of bytes to hash.", _EMPTY, (1, 16777216)),
+        ),
+        {},
+    ),
+    (
+        "get_scan_results",
+        "Get paginated results from the last 'scan_all' or 'start_mem_scan' under time_budget_ms. Narrow with next_scan or pass force_initialize=True if matches exceed auto_init_limit.",
+        (
+            _p("max", int, "Maximum number of scan results to return.", 100, (1, 10000)),
+            _p("offset", int, "Zero-based starting index into scan results.", 0, (0, None)),
+            _p("force_initialize", bool, "Initialize FoundList even when match count exceeds auto_init_limit.", False, bool),
+            _p("auto_init_limit", int, "Maximum matches to auto-initialize without force_initialize (0 disables limit).", 500000, (0, 5000000)),
+            _p("time_budget_ms", int, "Time budget in milliseconds for reading results.", 3000, (100, 10000)),
+        ),
+        {},
+    ),
+    (
+        "poll_mem_scan",
+        "Poll the background MemScan started by start_mem_scan ('running', 'done', or 'idle').",
+        (
+            _p("wait_ms", int, "Milliseconds to wait for completion before returning.", 0, (0, 10000)),
+            _p("force_initialize", bool, "Initialize FoundList even when match count exceeds auto_init_limit.", False, bool),
+            _p("auto_init_limit", int, "Maximum matches to auto-initialize without force_initialize.", 500000, (0, 5000000)),
+            _p("timeout_ms", int, "Pipe RPC timeout in milliseconds.", 30000),
+        ),
+        {"max_retries": 1, "timeout_clamp": (1000, 60000)},
+    ),
     ("cancel_mem_scan", "Safely cancel or release any active or retained MemScan/FoundList without freezing CE.", (), {"max_retries": 1}),
-    ("write_integer", "Write a number to memory. Types: byte, word, dword, qword, float, double.", (("address", str), ("value", int | float), ("type", str, "dword")), {}),
-    ("write_memory", "Write raw bytes to memory.", (("address", str), ("bytes", list[StrictInt], _EMPTY, _validate_write_bytes)), {}),
-    ("write_string", "Write a string to memory (ASCII or Wide/UTF-16).", (("address", str), ("value", str, _EMPTY, _validate_write_string), ("wide", bool, False)), {}),
-    ("generate_signature", "Generate a unique AOB signature that can find this specific address again.", (("address", str),), {}),
-    ("get_memory_regions", "List committed, readable memory regions. Optional filter like '+X', '+W-C'.", (("max", int, 100, (1, 5000)), ("protection", str, "", None, True), ("refresh", bool, False, bool, True)), {}),
-    ("enum_memory_regions_full", "Enumerate ALL memory regions in the process (Native EnumMemoryRegions).", (("max", int, 500, (1, 5000)), ("refresh", bool, False, bool, True)), {}),
-    ("disassemble", "Disassemble instructions starting at an address.", (("address", str), ("count", int, 20, (1, 1000))), {}),
-    ("get_instruction_info", "Get detailed info about a single instruction (size, bytes, opcode).", (("address", str),), {}),
-    ("find_function_boundaries", "Attempt to find the start and end of a function containing the address.", (("address", str), ("max_search", int, 4096, (0, 1048576))), {}),
-    ("analyze_function", "Analyze a function and list the CALL instructions it makes (direct and indirect).", (("address", str), ("max_instructions", int, 2000, (1, 20000)), ("max_bytes", int, 0x2000, (0x100, 0x10000))), {}),
-    ("dissect_structure", "Use CE's auto-guess feature to interpret memory at address as a structure.", (("address", str), ("size", int, 256, (1, 65536))), {}),
-    ("remove_breakpoint", "Remove a breakpoint by its ID.", (("id", str),), {}),
+    (
+        "write_integer",
+        "Write a number to memory. Types: byte, word, dword, qword, float, double.",
+        (
+            _p("address", str, "Target memory address to write."),
+            _p("value", int | float, "Numeric value to write."),
+            _p("type", WriteIntegerType, "Numeric value type to write.", "dword"),
+        ),
+        {},
+    ),
+    (
+        "write_memory",
+        "Write raw bytes to memory.",
+        (
+            _p("address", str, "Starting memory address to write."),
+            _p("bytes", list[StrictInt], "Non-empty list of byte values (0..255) to write.", _EMPTY, _validate_write_bytes, field_kw={"min_length": 1, "max_length": MAX_WRITE_MEMORY_BYTES}),
+        ),
+        {},
+    ),
+    (
+        "write_string",
+        "Write a string to memory (ASCII or Wide/UTF-16).",
+        (
+            _p("address", str, "Target memory address to write."),
+            _p("value", str, "String text to write into target memory.", _EMPTY, _validate_write_string),
+            _p("wide", bool, "Write UTF-16LE wide string instead of ASCII/UTF-8.", False),
+        ),
+        {},
+    ),
+    (
+        "generate_signature",
+        "Generate a unique AOB signature that can find this specific address again (time-budgeted and UI-pumping by default).",
+        (
+            _p("address", str, "Target address to generate a unique AOB signature for."),
+            _p("time_budget_ms", int, "Time budget in milliseconds for budgeted uniqueness search.", 3000, (100, 10000)),
+            _p("max_bytes", int, "Maximum signature length in bytes.", 64, (4, 256)),
+            _p("min_bytes", int, "Minimum starting signature length in bytes.", 8, (4, 64)),
+            _p("use_native", bool, "Invoke CE's blocking native getUniqueAOB instead of the budgeted scanner.", False, bool),
+        ),
+        {},
+    ),
+    (
+        "get_memory_regions",
+        "List committed, readable memory regions. Optional filter like '+X', '+W-C'.",
+        (
+            _p("max", int, "Maximum number of memory regions to return.", 100, (1, 5000)),
+            _p("protection", str, "Optional protection filter such as '+X', '+W', or '+W-C'.", "", None, omit_falsy=True),
+            _p("refresh", bool, "Bypass cached region list and re-enumerate memory regions.", False, bool, omit_falsy=True),
+        ),
+        {},
+    ),
+    (
+        "enum_memory_regions_full",
+        "Enumerate ALL memory regions in the process (Native EnumMemoryRegions).",
+        (
+            _p("max", int, "Maximum number of memory regions to return.", 500, (1, 5000)),
+            _p("refresh", bool, "Bypass cached region list and re-enumerate memory regions.", False, bool, omit_falsy=True),
+        ),
+        {},
+    ),
+    (
+        "disassemble",
+        "Disassemble instructions starting at an address.",
+        (
+            _p("address", str, "Starting address for disassembly."),
+            _p("count", int, "Number of instructions to disassemble.", 20, (1, 1000)),
+        ),
+        {},
+    ),
+    (
+        "get_instruction_info",
+        "Get detailed info about a single instruction (size, bytes, opcode).",
+        (_p("address", str, "Address of the instruction to inspect."),),
+        {},
+    ),
+    (
+        "find_function_boundaries",
+        "Attempt to find the start and end of a function containing the address.",
+        (
+            _p("address", str, "Address inside the target function."),
+            _p("max_search", int, "Maximum bytes to scan backward/forward for prologue and epilogue.", 4096, (0, 1048576)),
+        ),
+        {},
+    ),
+    (
+        "analyze_function",
+        "Analyze a function and list the CALL instructions it makes (direct and indirect).",
+        (
+            _p("address", str, "Address inside or at the start of the target function."),
+            _p("max_instructions", int, "Maximum instructions to analyze.", 2000, (1, 20000)),
+            _p("max_bytes", int, "Maximum function body size in bytes to read.", 0x2000, (0x100, 0x10000)),
+        ),
+        {},
+    ),
+    (
+        "dissect_structure",
+        "Use CE's auto-guess feature to interpret memory at address as a structure (paginated).",
+        (
+            _p("address", str, "Base address of the structure to dissect."),
+            _p("size", int, "Number of bytes to analyze.", 256, (1, 65536)),
+            _p("max_elements", int, "Maximum number of dissected structure elements to return.", 256, (1, 2000)),
+            _p("offset", int, "Zero-based starting element index for pagination.", 0, (0, None)),
+        ),
+        {},
+    ),
+    (
+        "remove_breakpoint",
+        "Remove a breakpoint by its ID.",
+        (_p("id", str, "Breakpoint identifier to remove."),),
+        {},
+    ),
     ("list_breakpoints", "List all active breakpoints.", (), {}),
     ("clear_all_breakpoints", "Remove ALL breakpoints.", (), {}),
-    ("get_breakpoint_hits", "Get hits and auto-retirement state for one breakpoint (or all if None). Set clear=True to flush.", (("id", str | None, None), ("clear", bool, False)), {}),
-    ("get_physical_address", "Translate Virtual Address to Physical Address (requires DBVM).", (("address", str),), {}),
-    ("start_dbvm_watch", "Start invisible DBVM hypervisor watch. Modes: 'w' (writes), 'r' (reads), 'x' (execute).", (("address", str), ("mode", str, "w"), ("max_entries", int, 1000, (1, 100000))), {}),
-    ("stop_dbvm_watch", "Stop DBVM watch and return results.", (("address", str),), {}),
-    ("poll_dbvm_watch", "Poll DBVM watch logs WITHOUT stopping. Set clear=False for sticky logs between polls.", (("address", str), ("max_results", int, 1000, (1, 10000)), ("clear", bool, True)), {}),
+    (
+        "get_breakpoint_hits",
+        "Get hits and auto-retirement state for one breakpoint (or all if None). Set clear=True to flush.",
+        (
+            _p("id", str | None, "Breakpoint ID to query, or None to aggregate hits across all breakpoints.", None),
+            _p("clear", bool, "Clear buffered hits after reading.", False),
+            _p("max_hits", int, "Maximum number of hits to return.", 200, (1, 2000)),
+            _p("offset", int, "Zero-based starting hit index for pagination.", 0, (0, None)),
+        ),
+        {},
+    ),
+    (
+        "get_physical_address",
+        "Translate Virtual Address to Physical Address (requires DBVM).",
+        (_p("address", str, "Virtual address to translate to a physical address."),),
+        {},
+    ),
+    (
+        "start_dbvm_watch",
+        "Start invisible DBVM hypervisor watch. Modes: 'w' (writes), 'r' (reads), 'rw' (read/write), 'x' (execute).",
+        (
+            _p("address", str, "Virtual address to watch with DBVM."),
+            _p("mode", DbvmWatchMode, "Watch trigger mode ('r', 'w', 'rw', or 'x').", "w"),
+            _p("max_entries", int, "Maximum DBVM log entries to buffer in kernel.", 1000, (1, 100000)),
+        ),
+        {},
+    ),
+    (
+        "stop_dbvm_watch",
+        "Stop DBVM watch and return bounded results.",
+        (
+            _p("address", str, "Virtual address of the active DBVM watch to stop."),
+            _p("max_results", int, "Maximum number of watch hits to disassemble and return.", 1000, (1, 10000)),
+        ),
+        {},
+    ),
+    (
+        "poll_dbvm_watch",
+        "Poll DBVM watch logs WITHOUT stopping. Set clear=False for sticky logs between polls.",
+        (
+            _p("address", str, "Virtual address of the active DBVM watch."),
+            _p("max_results", int, "Maximum number of hits to return.", 1000, (1, 10000)),
+            _p("clear", bool, "Clear buffered watch logs after polling.", True),
+        ),
+        {},
+    ),
     ("ping", "Check connectivity and get version info.", (), {}),
     ("cleanup", "Release all breakpoints, DBVM watches and scan objects without reloading CE Lua (keeps AA scripts).", (), {}),
 ):
@@ -517,23 +921,33 @@ def _put_opt(params: dict, truthy=(), not_none=(), bool_opt=()):
     for k, v in bool_opt:
         if v is not None: params[k] = bool(v)
 
-def _window_scan(method: str, base: dict, limit: int, max_limit: int, start_address: str, size: int, max_scan: int, time_budget_ms: int, max_windows: int, timeout_ms: int) -> str:
-    base.update(limit=_clamp_int(limit, 1, max_limit), max_scan=_clamp_scan_budget(max_scan), time_budget_ms=_clamp_int(time_budget_ms, 100, 10000), max_windows=_clamp_int(max_windows, 1, 64))
-    _put_opt(base, truthy=(("start_address", start_address), ("size", _clamp_scan_budget(size) if size else 0)))
-    return format_result(ce_client.send_command(method, base, timeout_ms=_clamp_int(timeout_ms, 1000, 60000), max_retries=1))
 
-def _bp_call(method: str, address: str, id: str | None, capture_registers: bool, capture_stack: bool, stack_depth: int, one_shot: bool, max_hits: int | None, max_triggers: int, conditions: list[dict] | None, **extra) -> str:
+def _window_scan(method: str, base: dict, limit: int, max_limit: int, start_address: str, size: int, max_scan: int, time_budget_ms: int, max_windows: int, timeout_ms: int) -> str:
+    base.update(
+        limit=_validate_int_range(limit, "limit", 1, max_limit),
+        max_scan=_validate_scan_budget(max_scan, "max_scan"),
+        time_budget_ms=_validate_int_range(time_budget_ms, "time_budget_ms", 100, 10000),
+        max_windows=_validate_int_range(max_windows, "max_windows", 1, 64),
+    )
+    valid_size = _validate_scan_budget(size, "size", allow_zero=True)
+    _put_opt(base, truthy=(("start_address", start_address), ("size", valid_size)))
+    return format_result(ce_client.send_command(method, base, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1))
+
+
+def _bp_call(method: str, address: str, id: str | None, capture_registers: bool, capture_stack: bool, stack_depth: int, one_shot: bool, max_hits: int | None, max_triggers: int, conditions: list[BreakpointCondition] | None, **extra) -> str:
+    if "size" in extra:
+        extra["size"] = _validate_data_bp_size(extra["size"])
     _check_list_limit("conditions", conditions, MAX_BP_CONDITIONS)
     _check_membership_limits("conditions", conditions, 256)
     params = {
         "address": address, "id": id, **extra,
         "capture_registers": bool(capture_registers), "capture_stack": bool(capture_stack),
-        "stack_depth": _clamp_int(stack_depth, 1, MAX_BP_STACK_DEPTH),
-        "one_shot": bool(one_shot), "max_triggers": _clamp_int(max_triggers, 0, 10000),
+        "stack_depth": _validate_int_range(stack_depth, "stack_depth", 1, MAX_BP_STACK_DEPTH),
+        "one_shot": bool(one_shot), "max_triggers": _validate_int_range(max_triggers, "max_triggers", 0, 10000),
         "conditions": conditions or [],
     }
     if max_hits is not None:
-        params["max_hits"] = _clamp_int(max_hits, 0, 500)
+        params["max_hits"] = _validate_int_range(max_hits, "max_hits", 0, 500)
     return format_result(ce_client.send_command(method, params, timeout_ms=CE_BREAKPOINT_TIMEOUT_MS, max_retries=1))
 
 
@@ -542,7 +956,7 @@ def _check_list_limit(name: str, values, limit: int) -> None:
         raise ValueError(f"{name} length {len(values)} exceeds maximum of {limit}")
 
 
-def _check_membership_limits(name: str, entries: list[dict] | None, limit: int) -> None:
+def _check_membership_limits(name: str, entries: Sequence[dict[str, Any]] | None, limit: int) -> None:
     for index, entry in enumerate(entries or []):
         operator = entry.get("op", entry.get("operator"))
         if isinstance(operator, str) and operator.lower() == "in":
@@ -552,61 +966,141 @@ def _check_membership_limits(name: str, entries: list[dict] | None, limit: int) 
             _check_list_limit(f"{name}[{index}].values", values, limit)
 
 
-def _eval_lua_cmd(code: str, structured: bool, time_budget_ms: int):
-    budget = _clamp_int(time_budget_ms, 0, 300000)
-    return ce_client.send_command("evaluate_lua", {"code": code, "serialize_result": structured, "time_budget_ms": budget}, timeout_ms=max(CE_READ_TIMEOUT_MS, budget + 10000) if budget > 0 else None)
+def _eval_lua_cmd(code: str, structured: bool, time_budget_ms: int, max_result_bytes: int = 65536):
+    budget = _validate_int_range(time_budget_ms, "time_budget_ms", 0, 300000)
+    cap_bytes = _validate_int_range(max_result_bytes, "max_result_bytes", 1024, 1048576)
+    return ce_client.send_command(
+        "evaluate_lua",
+        {"code": code, "serialize_result": structured, "time_budget_ms": budget, "max_result_bytes": cap_bytes},
+        timeout_ms=max(CE_READ_TIMEOUT_MS, budget + 10000) if budget > 0 else None,
+    )
+
 
 @threaded_tool()
-def read_pointer(address: str, offsets: list[int] | None = None) -> str:
+def read_pointer(
+    address: Annotated[str, Field(description="Base memory address of the pointer.")],
+    offsets: Annotated[list[int] | None, Field(max_length=MAX_POINTER_CHAIN_DEPTH, description="Optional list of signed byte offsets for multi-level dereferencing.")] = None,
+) -> str:
     """Read one pointer at address, or follow a pointer chain if offsets are provided."""
     if offsets:
         return format_result(ce_client.send_command("read_pointer_chain", {"base": address, "offsets": _validate_pointer_offsets(offsets)}))
     return format_result(ce_client.send_command("read_pointer", {"address": address}))
+
+
 @threaded_tool()
-def scan_all(value: str | int | float, type: str = "dword", protection: str = "+W-C", start_address: str = "", size: int = 0, max_scan: int = MAX_SCAN_BUDGET) -> str:
+def scan_all(
+    value: Annotated[str | int | float, Field(description="Target value or string to search for.")],
+    type: Annotated[ScanAllType, Field(description="Value type to scan for.")] = "dword",
+    protection: Annotated[str, Field(description="Memory protection filter (e.g. '+W-C').")] = "+W-C",
+    start_address: Annotated[str, Field(description="Optional starting address for the scan window.")] = "",
+    size: Annotated[int, Field(ge=0, le=MAX_SCAN_BUDGET, description="Explicit scan window size in bytes (0 for automatic window).")] = 0,
+    max_scan: Annotated[int, Field(ge=1, le=MAX_SCAN_BUDGET, description="Maximum bytes to scan in this window.")] = MAX_SCAN_BUDGET,
+) -> str:
     """Unified memory scanner capped to one 200,000-address window per call."""
-    params = {"value": value, "type": type, "protection": protection, "max_scan": _clamp_scan_budget(max_scan)}
-    _put_opt(params, truthy=(("start_address", start_address), ("size", _clamp_scan_budget(size) if size else 0)))
+    params = {"value": value, "type": type, "protection": protection, "max_scan": _validate_scan_budget(max_scan, "max_scan")}
+    valid_size = _validate_scan_budget(size, "size", allow_zero=True)
+    _put_opt(params, truthy=(("start_address", start_address), ("size", valid_size)))
     return format_result(ce_client.send_command("scan_all", params))
+
+
 @threaded_tool()
-def next_scan(value: str | int | float | None = None, scan_type: str = "exact", value2: str | int | float | None = None, hex: bool = False, wait_ms: int = 2000, auto_init_limit: int = 500000, force_initialize: bool = False, timeout_ms: int = 30000) -> str:
+def next_scan(
+    value: Annotated[str | int | float | None, Field(description="Target value (omit for changed/unchanged/increased/decreased).")] = None,
+    scan_type: Annotated[NextScanType, Field(description="Comparison mode for narrowing active scan results.")] = "exact",
+    value2: Annotated[str | int | float | None, Field(description="Upper bound value when scan_type='between'.")] = None,
+    hex: Annotated[bool, Field(description="Interpret string value inputs as hexadecimal.")] = False,
+    wait_ms: Annotated[int, Field(ge=0, le=10000, description="Milliseconds to wait for completion before returning.")] = 2000,
+    auto_init_limit: Annotated[int, Field(ge=0, le=5000000, description="Maximum matches to auto-initialize without force_initialize.")] = 500000,
+    force_initialize: Annotated[bool, Field(description="Initialize FoundList even when matches exceed auto_init_limit.")] = False,
+    timeout_ms: Annotated[int, Field(ge=1000, le=60000, description="Pipe RPC timeout in milliseconds.")] = 30000,
+) -> str:
     """Filter active MemScan results (exact, increased, decreased, changed, unchanged, bigger, smaller, between).
     Pass value=None for changed/unchanged/increased/decreased, value2 for between. Runs async with wait_ms."""
-    params: dict = {"scan_type": scan_type, "hex": bool(hex), "wait_ms": _clamp_int(wait_ms, 0, 10000), "auto_init_limit": _clamp_int(auto_init_limit, 0, 5000000), "force_initialize": bool(force_initialize)}
+    params: dict = {
+        "scan_type": scan_type, "hex": bool(hex),
+        "wait_ms": _validate_int_range(wait_ms, "wait_ms", 0, 10000),
+        "auto_init_limit": _validate_int_range(auto_init_limit, "auto_init_limit", 0, 5000000),
+        "force_initialize": bool(force_initialize),
+    }
     _put_opt(params, not_none=(("value", value), ("value2", value2)))
-    return format_result(ce_client.send_command("next_scan", params, timeout_ms=_clamp_int(timeout_ms, 1000, 60000), max_retries=1))
+    return format_result(ce_client.send_command("next_scan", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1))
+
+
 @threaded_tool()
 def start_mem_scan(
-    value: str | int | float | None = None, type: str = "dword", scan_option: str = "exact", value2: str | int | float | None = None,
-    protection: str = "+W-C", start_address: str = "", end_address: str = "", size: int = 0, alignment: int | None = None,
-    hex: bool = False, case_sensitive: bool = False, only_one: bool = False, mem_private: bool | None = None,
-    mem_image: bool | None = None, mem_mapped: bool | None = None, wait_ms: int = 2000, auto_init_limit: int = 500000,
-    force_initialize: bool = False, replace: bool = False, timeout_ms: int = 30000,
+    value: Annotated[str | int | float | None, Field(description="Target value to search for (omit for scan_option='unknown').")] = None,
+    type: Annotated[MemScanVarType, Field(description="Cheat Engine variable type to scan.")] = "dword",
+    scan_option: Annotated[MemScanOption, Field(description="Initial scan comparison mode.")] = "exact",
+    value2: Annotated[str | int | float | None, Field(description="Upper bound value when scan_option='between'.")] = None,
+    protection: Annotated[str, Field(description="Memory protection filter (e.g. '+W-C').")] = "+W-C",
+    start_address: Annotated[str, Field(description="Optional lower bound address for scan range.")] = "",
+    end_address: Annotated[str, Field(description="Optional upper bound address for scan range.")] = "",
+    size: Annotated[int, Field(ge=0, le=0x7FFFFFFFFFFF, description="Optional byte length from start_address (0 omits size).")] = 0,
+    alignment: Annotated[AlignmentValue | None, Field(description="Optional byte alignment (1, 2, 4, 8, or 16).")] = None,
+    hex: Annotated[bool, Field(description="Interpret string value inputs as hexadecimal.")] = False,
+    case_sensitive: Annotated[bool, Field(description="Case-sensitive matching for string scans.")] = False,
+    only_one: Annotated[bool, Field(description="Stop after finding the first match.")] = False,
+    mem_private: Annotated[bool | None, Field(description="Include private memory pages.")] = None,
+    mem_image: Annotated[bool | None, Field(description="Include image (module) memory pages.")] = None,
+    mem_mapped: Annotated[bool | None, Field(description="Include mapped memory pages.")] = None,
+    wait_ms: Annotated[int, Field(ge=0, le=10000, description="Milliseconds to wait for completion before returning.")] = 2000,
+    auto_init_limit: Annotated[int, Field(ge=0, le=5000000, description="Maximum matches to auto-initialize without force_initialize.")] = 500000,
+    force_initialize: Annotated[bool, Field(description="Initialize FoundList even when matches exceed auto_init_limit.")] = False,
+    replace: Annotated[bool, Field(description="Cancel and replace any currently running MemScan.")] = False,
+    timeout_ms: Annotated[int, Field(ge=1000, le=60000, description="Pipe RPC timeout in milliseconds.")] = 30000,
 ) -> str:
     """Start a full-process native multi-threaded Cheat Engine MemScan without freezing CE.
     Waits up to wait_ms; if still running, returns status='running' for poll_mem_scan/cancel_mem_scan."""
     valid_align = _validate_alignment(alignment, allow_none=True)
+    valid_size = _validate_int_range(size, "size", 1, 0x7FFFFFFFFFFF, allow_zero=True)
     params: dict = {
         "type": type, "scan_option": scan_option, "protection": protection, "hex": bool(hex),
-        "case_sensitive": bool(case_sensitive), "only_one": bool(only_one), "wait_ms": _clamp_int(wait_ms, 0, 10000),
-        "auto_init_limit": _clamp_int(auto_init_limit, 0, 5000000), "force_initialize": bool(force_initialize), "replace": bool(replace),
+        "case_sensitive": bool(case_sensitive), "only_one": bool(only_one),
+        "wait_ms": _validate_int_range(wait_ms, "wait_ms", 0, 10000),
+        "auto_init_limit": _validate_int_range(auto_init_limit, "auto_init_limit", 0, 5000000),
+        "force_initialize": bool(force_initialize), "replace": bool(replace),
     }
     _put_opt(
         params,
-        truthy=(("start_address", start_address), ("end_address", end_address), ("size", _clamp_int(size, 1, 0x7FFFFFFFFFFF) if size else 0)),
+        truthy=(("start_address", start_address), ("end_address", end_address), ("size", valid_size)),
         not_none=(("value", value), ("value2", value2), ("alignment", valid_align)),
         bool_opt=(("mem_private", mem_private), ("mem_image", mem_image), ("mem_mapped", mem_mapped)),
     )
-    return format_result(ce_client.send_command("start_mem_scan", params, timeout_ms=_clamp_int(timeout_ms, 1000, 60000), max_retries=1))
+    return format_result(ce_client.send_command("start_mem_scan", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1))
+
+
 @threaded_tool()
 def scan_objects(
-    mode: str = "table", table_address: str = "", chunks_address: str = "", count: int = 0, chunk_elements: int = 65536,
-    stride: int = 0, pointer_offset: int = 0, deref: bool | None = None, base_offset: int = 0, addresses: list[str] | None = None,
-    start_address: str = "", size: int = 0, protection: str | None = None, alignment: int | None = None, max_windows: int = 16,
-    window_size: int = 1048576, cursor: int | str | None = None, vtable_offset: int = 0, vtable_values: list[str] | None = None,
-    rtti_contains: str = "", rtti_exact: str = "", include_rtti: bool = False, filters: list[dict] | None = None,
-    extract: list[dict] | None = None, limit: int = 100, max_entries: int = 500000, time_budget_ms: int = 1500,
-    refresh: bool = False, refresh_modules: bool = False, timeout_ms: int = 30000,
+    mode: Annotated[ScanObjectsMode, Field(description="Object source mode ('table', 'chunked_table', 'foundlist', 'addresses', or 'memory').")] = "table",
+    table_address: Annotated[str, Field(description="Base address of the object table (for mode='table').")] = "",
+    chunks_address: Annotated[str, Field(description="Base address of chunk pointer array (for mode='chunked_table').")] = "",
+    count: Annotated[int, Field(ge=0, le=10000000, description="Total entries in table/chunked_table (0 omits explicit count).")] = 0,
+    chunk_elements: Annotated[int, Field(ge=1, le=1048576, description="Number of elements per chunk in chunked_table mode.")] = 65536,
+    stride: Annotated[int, Field(ge=0, le=65536, description="Byte stride between table entries (0 uses pointer size).")] = 0,
+    pointer_offset: Annotated[int, Field(ge=0, le=65536, description="Byte offset of the object pointer inside each table entry.")] = 0,
+    deref: Annotated[bool | None, Field(description="Whether to dereference each entry pointer to reach the object.")] = None,
+    base_offset: Annotated[int, Field(ge=-16777216, le=16777216, description="Signed offset added to each candidate object address.")] = 0,
+    addresses: Annotated[list[str] | None, Field(max_length=10000, description="Explicit list of candidate object addresses (for mode='addresses').")] = None,
+    start_address: Annotated[str, Field(description="Optional starting address for mode='memory'.")] = "",
+    size: Annotated[int, Field(ge=0, le=16777216, description="Optional byte size for bounded mode='memory' (0 omits explicit size).")] = 0,
+    protection: Annotated[str | None, Field(description="Optional memory protection filter for mode='memory'.")] = None,
+    alignment: Annotated[AlignmentValue | None, Field(description="Candidate address alignment (1, 2, 4, 8, or 16) for mode='memory'.")] = None,
+    max_windows: Annotated[int, Field(ge=1, le=256, description="Maximum memory windows to scan per call in mode='memory'.")] = 16,
+    window_size: Annotated[int, Field(ge=4096, le=4194304, description="Window size in bytes for mode='memory'.")] = 1048576,
+    cursor: Annotated[int | str | None, Field(description="Opaque pagination cursor returned by a previous scan_objects call.")] = None,
+    vtable_offset: Annotated[int, Field(ge=-65536, le=65536, description="Signed byte offset of the vtable pointer in each object.")] = 0,
+    vtable_values: Annotated[list[str] | None, Field(max_length=4096, description="Allowed vtable pointer addresses (hex strings).")] = None,
+    rtti_contains: Annotated[str, Field(description="Case-insensitive substring required in object RTTI class name.")] = "",
+    rtti_exact: Annotated[str, Field(description="Exact RTTI class name required on matching objects.")] = "",
+    include_rtti: Annotated[bool, Field(description="Include resolved RTTI class name in each returned match.")] = False,
+    filters: Annotated[list[ScanObjectFilter] | None, Field(max_length=32, description="Structured field predicates ANDed against each candidate object.")] = None,
+    extract: Annotated[list[ScanObjectExtract] | None, Field(max_length=32, description="Structured field definitions to extract from each matched object.")] = None,
+    limit: Annotated[int, Field(ge=1, le=2000, description="Maximum matched objects to return in this page.")] = 100,
+    max_entries: Annotated[int, Field(ge=1, le=5000000, description="Maximum candidate entries to inspect per call.")] = 500000,
+    time_budget_ms: Annotated[int, Field(ge=100, le=10000, description="Time budget in milliseconds for this scan call.")] = 1500,
+    refresh: Annotated[bool, Field(description="Force refresh of cached memory region metadata.")] = False,
+    refresh_modules: Annotated[bool, Field(description="Force refresh of cached module ranges.")] = False,
+    timeout_ms: Annotated[int, Field(ge=1000, le=60000, description="Pipe RPC timeout in milliseconds.")] = 30000,
 ) -> str:
     """High-throughput anti-freeze object scanner with resumable next_cursor pagination.
     Modes: 'table', 'chunked_table', 'foundlist', 'memory' (requires constraint; defaults '+W' unbounded or '+R' bounded), 'addresses' (up to 10,000).
@@ -619,83 +1113,200 @@ def scan_objects(
     _check_list_limit("filters", filters, 32)
     _check_list_limit("extract", extract, 32)
     _check_membership_limits("filters", filters, 4096)
+    valid_count = _validate_int_range(count, "count", 1, 10000000, allow_zero=True)
+    valid_stride = _validate_int_range(stride, "stride", 1, 65536, allow_zero=True)
+    valid_size = _validate_int_range(size, "size", 1, 16777216, allow_zero=True)
     params: dict = {
-        "mode": mode, "chunk_elements": _clamp_int(chunk_elements, 1, 1048576), "pointer_offset": _clamp_int(pointer_offset, 0, 65536),
-        "base_offset": _clamp_int(base_offset, -16777216, 16777216), "max_windows": _clamp_int(max_windows, 1, 256),
-        "window_size": _clamp_int(window_size, 4096, 4194304), "vtable_offset": _clamp_int(vtable_offset, -65536, 65536),
-        "include_rtti": bool(include_rtti), "limit": _clamp_int(limit, 1, 2000), "max_entries": _clamp_int(max_entries, 1, 5000000),
-        "time_budget_ms": _clamp_int(time_budget_ms, 100, 10000), "max_response_bytes": max(4096, min(MAX_RESPONSE_BYTES - 65536, 16 * 1024 * 1024)),
+        "mode": mode,
+        "chunk_elements": _validate_int_range(chunk_elements, "chunk_elements", 1, 1048576),
+        "pointer_offset": _validate_int_range(pointer_offset, "pointer_offset", 0, 65536),
+        "base_offset": _validate_int_range(base_offset, "base_offset", -16777216, 16777216),
+        "max_windows": _validate_int_range(max_windows, "max_windows", 1, 256),
+        "window_size": _validate_int_range(window_size, "window_size", 4096, 4194304),
+        "vtable_offset": _validate_int_range(vtable_offset, "vtable_offset", -65536, 65536),
+        "include_rtti": bool(include_rtti),
+        "limit": _validate_int_range(limit, "limit", 1, 2000),
+        "max_entries": _validate_int_range(max_entries, "max_entries", 1, 5000000),
+        "time_budget_ms": _validate_int_range(time_budget_ms, "time_budget_ms", 100, 10000),
+        "max_response_bytes": max(4096, min(MAX_RESPONSE_BYTES - 65536, 16 * 1024 * 1024)),
         "refresh": bool(refresh), "refresh_modules": bool(refresh_modules),
     }
     _put_opt(
         params,
         truthy=(("table_address", table_address), ("chunks_address", chunks_address), ("start_address", start_address), ("rtti_contains", rtti_contains), ("rtti_exact", rtti_exact),
-                ("count", _clamp_int(count, 1, 10000000) if count else 0), ("stride", _clamp_int(stride, 1, 65536) if stride else 0), ("size", _clamp_int(size, 1, 16777216) if size else 0)),
+                ("count", valid_count), ("stride", valid_stride), ("size", valid_size)),
         not_none=(("addresses", addresses), ("protection", protection), ("alignment", valid_align), ("vtable_values", vtable_values), ("filters", filters), ("extract", extract)),
         bool_opt=(("deref", deref),),
     )
     if cursor is not None and cursor != "":
         params["cursor"] = cursor
-    return format_result(ce_client.send_command("scan_objects", params, timeout_ms=_clamp_int(timeout_ms, 1000, 60000), max_retries=1))
+    return format_result(ce_client.send_command("scan_objects", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1))
+
+
 @threaded_tool()
-def aob_scan(pattern: str, protection: str = "+X", limit: int = 100, start_address: str = "", size: int = 0, time_budget_ms: int = 1500, max_windows: int = 1, allow_unsafe_global: bool = False, alignment: int = 1, timeout_ms: int = 30000) -> str:
+def aob_scan(
+    pattern: Annotated[str, Field(description="Space-separated hex byte pattern with optional '?'/'??' wildcards.")],
+    protection: Annotated[str, Field(description="Memory protection filter (default '+X').")] = "+X",
+    limit: Annotated[int, Field(ge=1, le=1000, description="Maximum matching addresses to return.")] = 100,
+    start_address: Annotated[str, Field(description="Optional starting address for scan window.")] = "",
+    size: Annotated[int, Field(ge=0, le=MAX_SCAN_BUDGET, description="Explicit scan window size in bytes (0 for automatic window).")] = 0,
+    time_budget_ms: Annotated[int, Field(ge=100, le=10000, description="Time budget in milliseconds for this scan call.")] = 1500,
+    max_windows: Annotated[int, Field(ge=1, le=64, description="Maximum 200,000-byte windows to scan per call.")] = 1,
+    allow_unsafe_global: Annotated[bool, Field(description="Allow unbounded scans for low-entropy AOB patterns.")] = False,
+    alignment: Annotated[AlignmentValue, Field(description="Match address alignment in bytes (1, 2, 4, 8, or 16).")] = 1,
+    timeout_ms: Annotated[int, Field(ge=1000, le=60000, description="Pipe RPC timeout in milliseconds.")] = 30000,
+) -> str:
     """Scan for an AOB pattern (e.g. "48 8B 05 ?? ?? ?? ??") across 200,000-address windows (up to 64).
     Low-entropy unbounded scans require allow_unsafe_global=True. alignment must be 1, 2, 4, 8, or 16."""
     params = {
-        "pattern": pattern, "protection": protection, "limit": _clamp_int(limit, 1, 1000), "time_budget_ms": _clamp_int(time_budget_ms, 100, 10000),
-        "max_windows": _clamp_int(max_windows, 1, 64), "allow_unsafe_global": bool(allow_unsafe_global), "alignment": _validate_alignment(alignment, allow_none=False),
+        "pattern": pattern, "protection": protection,
+        "limit": _validate_int_range(limit, "limit", 1, 1000),
+        "time_budget_ms": _validate_int_range(time_budget_ms, "time_budget_ms", 100, 10000),
+        "max_windows": _validate_int_range(max_windows, "max_windows", 1, 64),
+        "allow_unsafe_global": bool(allow_unsafe_global),
+        "alignment": _validate_alignment(alignment, allow_none=False),
     }
-    _put_opt(params, truthy=(("start_address", start_address), ("size", _clamp_int(size, 1, MAX_SCAN_BUDGET) if size else 0)))
-    return format_result(ce_client.send_command("aob_scan", params, timeout_ms=_clamp_int(timeout_ms, 1000, 60000), max_retries=1))
+    valid_size = _validate_scan_budget(size, "size", allow_zero=True)
+    _put_opt(params, truthy=(("start_address", start_address), ("size", valid_size)))
+    return format_result(ce_client.send_command("aob_scan", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1))
+
+
 @threaded_tool()
-def search_string(string: str, wide: bool = False, limit: int = 100, start_address: str = "", size: int = 0, max_scan: int = MAX_SCAN_BUDGET, time_budget_ms: int = 1500, max_windows: int = 1, timeout_ms: int = 30000) -> str:
+def search_string(
+    string: Annotated[str, Field(description="Text string to search for in memory.")],
+    wide: Annotated[bool, Field(description="Search for UTF-16LE wide string instead of ASCII/UTF-8.")] = False,
+    limit: Annotated[int, Field(ge=1, le=1000, description="Maximum matching addresses to return.")] = 100,
+    start_address: Annotated[str, Field(description="Optional starting address for scan window.")] = "",
+    size: Annotated[int, Field(ge=0, le=MAX_SCAN_BUDGET, description="Explicit scan window size in bytes (0 for automatic window).")] = 0,
+    max_scan: Annotated[int, Field(ge=1, le=MAX_SCAN_BUDGET, description="Maximum bytes to scan per window.")] = MAX_SCAN_BUDGET,
+    time_budget_ms: Annotated[int, Field(ge=100, le=10000, description="Time budget in milliseconds for this scan call.")] = 1500,
+    max_windows: Annotated[int, Field(ge=1, le=64, description="Maximum windows to scan per call.")] = 1,
+    timeout_ms: Annotated[int, Field(ge=1000, le=60000, description="Pipe RPC timeout in milliseconds.")] = 30000,
+) -> str:
     """Search for a text string in memory across up to 64 200,000-address windows per call."""
     return _window_scan("search_string", {"string": string, "wide": wide}, limit, 1000, start_address, size, max_scan, time_budget_ms, max_windows, timeout_ms)
+
+
 @threaded_tool()
-def find_references(address: str, limit: int = 50, start_address: str = "", size: int = 0, max_scan: int = MAX_SCAN_BUDGET, time_budget_ms: int = 1500, max_windows: int = 1, timeout_ms: int = 30000) -> str:
+def find_references(
+    address: Annotated[str, Field(description="Target address whose embedded references should be located.")],
+    limit: Annotated[int, Field(ge=1, le=1000, description="Maximum references to return.")] = 50,
+    start_address: Annotated[str, Field(description="Optional starting address for scan window.")] = "",
+    size: Annotated[int, Field(ge=0, le=MAX_SCAN_BUDGET, description="Explicit scan window size in bytes (0 for automatic window).")] = 0,
+    max_scan: Annotated[int, Field(ge=1, le=MAX_SCAN_BUDGET, description="Maximum bytes to scan per window.")] = MAX_SCAN_BUDGET,
+    time_budget_ms: Annotated[int, Field(ge=100, le=10000, description="Time budget in milliseconds for this scan call.")] = 1500,
+    max_windows: Annotated[int, Field(ge=1, le=64, description="Maximum windows to scan per call.")] = 1,
+    timeout_ms: Annotated[int, Field(ge=1000, le=60000, description="Pipe RPC timeout in milliseconds.")] = 30000,
+) -> str:
     """Find instructions whose bytes embed this address (executable regions only, up to 64 windows)."""
     return _window_scan("find_references", {"address": address, "protection": "+X"}, limit, 1000, start_address, size, max_scan, time_budget_ms, max_windows, timeout_ms)
+
+
 @threaded_tool()
-def find_call_references(function_address: str, start_address: str = "", size: int = 0, limit: int = 20, max_scan: int = MAX_SCAN_BUDGET, time_budget_ms: int = 1500, max_windows: int = 1, timeout_ms: int = 30000) -> str:
+def find_call_references(
+    function_address: Annotated[str, Field(description="Target function entry address to find CALL instructions to.")],
+    start_address: Annotated[str, Field(description="Optional starting address for scan window.")] = "",
+    size: Annotated[int, Field(ge=0, le=MAX_SCAN_BUDGET, description="Explicit scan window size in bytes (0 for automatic window).")] = 0,
+    limit: Annotated[int, Field(ge=1, le=50, description="Maximum CALL sites to return.")] = 20,
+    max_scan: Annotated[int, Field(ge=1, le=MAX_SCAN_BUDGET, description="Maximum bytes to scan per window.")] = MAX_SCAN_BUDGET,
+    time_budget_ms: Annotated[int, Field(ge=100, le=10000, description="Time budget in milliseconds for this scan call.")] = 1500,
+    max_windows: Annotated[int, Field(ge=1, le=64, description="Maximum windows to scan per call.")] = 1,
+    timeout_ms: Annotated[int, Field(ge=1000, le=60000, description="Pipe RPC timeout in milliseconds.")] = 30000,
+) -> str:
     """Find CALL references inside capped executable scan windows (up to 64 windows)."""
     return _window_scan("find_call_references", {"address": function_address, "protection": "+X"}, limit, 50, start_address, size, max_scan, time_budget_ms, max_windows, timeout_ms)
+
+
 @threaded_tool()
-def set_breakpoint(address: str, id: str | None = None, capture_registers: bool = True, capture_stack: bool = False, stack_depth: int = 16, one_shot: bool = True, max_hits: int | None = None, max_triggers: int = 256, conditions: list[dict] | None = None) -> str:
+def set_breakpoint(
+    address: Annotated[str, Field(description="Target instruction address for the hardware execution breakpoint.")],
+    id: Annotated[str | None, Field(description="Optional custom identifier for this breakpoint.")] = None,
+    capture_registers: Annotated[bool, Field(description="Capture CPU register state on each matched hit.")] = True,
+    capture_stack: Annotated[bool, Field(description="Capture stack words on each matched hit.")] = False,
+    stack_depth: Annotated[int, Field(ge=1, le=MAX_BP_STACK_DEPTH, description="Number of stack slots to capture when capture_stack=True.")] = 16,
+    one_shot: Annotated[bool, Field(description="Automatically retire the breakpoint after the first matched hit.")] = True,
+    max_hits: Annotated[int | None, Field(ge=0, le=500, description="Maximum matched hits before auto-retirement (0 = unlimited, None = default).")] = None,
+    max_triggers: Annotated[int, Field(ge=0, le=10000, description="Maximum total stops including condition misses before auto-retirement (0 = unlimited).")] = 256,
+    conditions: Annotated[list[BreakpointCondition] | None, Field(max_length=MAX_BP_CONDITIONS, description="Optional ANDed register/memory filter conditions.")] = None,
+) -> str:
     """Set a bounded hardware execution breakpoint (requires status.debugger_started=True).
     Defaults to one-shot. Conditions (ANDed): register {"kind":"register","register":"R8","operator":"in","values":[42]}
     or memory {"kind":"memory","base_register":"RDX","offset":0,"size":1,"operator":"eq","value":1}.
     Operators: eq, ne, lt, le, gt, ge, in, mask_eq. max_triggers caps total stops including misses."""
     return _bp_call("set_breakpoint", address, id, capture_registers, capture_stack, stack_depth, one_shot, max_hits, max_triggers, conditions)
+
+
 @threaded_tool()
-def set_data_breakpoint(address: str, id: str | None = None, access_type: str = "w", size: int = 4, capture_registers: bool = True, capture_stack: bool = False, stack_depth: int = 16, one_shot: bool = True, max_hits: int | None = None, max_triggers: int = 256, conditions: list[dict] | None = None) -> str:
+def set_data_breakpoint(
+    address: Annotated[str, Field(description="Target data address (must be aligned to size).")],
+    id: Annotated[str | None, Field(description="Optional custom identifier for this breakpoint.")] = None,
+    access_type: Annotated[DataBreakpointAccess, Field(description="Access mode to watch ('r', 'w', or 'rw').")] = "w",
+    size: Annotated[int, Field(ge=1, le=8, description="Watch width in bytes (must be 1, 2, 4, or 8).")] = 4,
+    capture_registers: Annotated[bool, Field(description="Capture CPU register state on each matched hit.")] = True,
+    capture_stack: Annotated[bool, Field(description="Capture stack words on each matched hit.")] = False,
+    stack_depth: Annotated[int, Field(ge=1, le=MAX_BP_STACK_DEPTH, description="Number of stack slots to capture when capture_stack=True.")] = 16,
+    one_shot: Annotated[bool, Field(description="Automatically retire the breakpoint after the first matched hit.")] = True,
+    max_hits: Annotated[int | None, Field(ge=0, le=500, description="Maximum matched hits before auto-retirement (0 = unlimited, None = default).")] = None,
+    max_triggers: Annotated[int, Field(ge=0, le=10000, description="Maximum total stops including condition misses before auto-retirement (0 = unlimited).")] = 256,
+    conditions: Annotated[list[BreakpointCondition] | None, Field(max_length=MAX_BP_CONDITIONS, description="Optional ANDed register/memory filter conditions.")] = None,
+) -> str:
     """Set a bounded hardware data breakpoint ('r', 'w', or 'rw'; requires status.debugger_started=True).
     Supports the same condition, one_shot, max_hits, and max_triggers controls as set_breakpoint."""
     return _bp_call("set_data_breakpoint", address, id, capture_registers, capture_stack, stack_depth, one_shot, max_hits, max_triggers, conditions, access_type=access_type, size=size)
+
+
 @threaded_tool()
-def evaluate_lua(code: str, structured: bool = False, time_budget_ms: int = 30000) -> str:
+def evaluate_lua(
+    code: Annotated[str, Field(description="Lua source code to execute in Cheat Engine.")],
+    structured: Annotated[bool, Field(description="Serialize returned Lua tables as structured JSON instead of tostring().")] = False,
+    time_budget_ms: Annotated[int, Field(ge=0, le=300000, description="Watchdog execution budget in milliseconds (0 disables watchdog).")] = 30000,
+    max_result_bytes: Annotated[int, Field(ge=1024, le=1048576, description="Maximum serialized result size in bytes before truncation.")] = 65536,
+) -> str:
     """Execute Lua code in Cheat Engine with an anti-freeze watchdog (time_budget_ms 0..300000, 0 disables).
     Set structured=True to preserve table results; blocking native C calls report overrun upon return."""
-    return format_result(_eval_lua_cmd(code, structured, time_budget_ms))
+    return format_result(_eval_lua_cmd(code, structured, time_budget_ms, max_result_bytes))
+
+
 @threaded_tool()
-def auto_assemble(script: str = "", id: str = "last", disable: bool = False) -> str:
+def auto_assemble(
+    script: Annotated[str, Field(description="AutoAssembler script source (required unless disable=True).")] = "",
+    id: Annotated[str, Field(description="Identifier used to store/retrieve the script's [DISABLE] metadata.")] = "last",
+    disable: Annotated[bool, Field(description="Revert a previously enabled AutoAssembler script stored under id.")] = False,
+) -> str:
     """Run an AutoAssembler script stored under `id`. Call with disable=True and the same id to revert [DISABLE]."""
     params: dict = {"id": id, "disable": bool(disable)}
     if not disable:
         if not script:
-            return format_result({"success": False, "error": "script is required unless disable=True"})
+            raise ValueError("script is required unless disable=True")
         params["script"] = script
     return format_result(ce_client.send_command("auto_assemble", params))
+
+
 @threaded_tool()
-def evaluate_lua_file(file_path: str, encoding: str = "auto", structured: bool = False, time_budget_ms: int = 30000) -> str:
+def evaluate_lua_file(
+    file_path: Annotated[str, Field(description="Local file path inside CE_MCP_ALLOWED_FILE_ROOTS containing Lua code.")],
+    encoding: Annotated[str, Field(description="File text encoding or 'auto' for BOM/UTF-8/GB18030 detection.")] = "auto",
+    structured: Annotated[bool, Field(description="Serialize returned Lua tables as structured JSON instead of tostring().")] = False,
+    time_budget_ms: Annotated[int, Field(ge=0, le=300000, description="Watchdog execution budget in milliseconds (0 disables watchdog).")] = 30000,
+    max_result_bytes: Annotated[int, Field(ge=1024, le=1048576, description="Maximum serialized result size in bytes before truncation.")] = 65536,
+) -> str:
     """Load Lua code from a local file inside CE_MCP_ALLOWED_FILE_ROOTS and execute it in Cheat Engine with an anti-freeze watchdog."""
     code, used_encoding, resolved_path = _read_text_file_robust(file_path, encoding, require_allowed_roots=True)
-    return format_result(_attach_source_metadata(_eval_lua_cmd(code, structured, time_budget_ms), resolved_path, used_encoding, len(code)))
+    return format_result(_attach_source_metadata(_eval_lua_cmd(code, structured, time_budget_ms, max_result_bytes), resolved_path, used_encoding, len(code)))
+
+
 @threaded_tool()
-def auto_assemble_file(file_path: str, encoding: str = "auto", id: str = "last") -> str:
+def auto_assemble_file(
+    file_path: Annotated[str, Field(description="Local file path inside CE_MCP_ALLOWED_FILE_ROOTS containing an AutoAssembler script.")],
+    encoding: Annotated[str, Field(description="File text encoding or 'auto' for BOM/UTF-8/GB18030 detection.")] = "auto",
+    id: Annotated[str, Field(description="Identifier used to store the script's [DISABLE] metadata.")] = "last",
+) -> str:
     """Load an AutoAssembler script from a local file inside CE_MCP_ALLOWED_FILE_ROOTS and execute it."""
     script, used_encoding, resolved_path = _read_text_file_robust(file_path, encoding, require_allowed_roots=True)
     result = ce_client.send_command("auto_assemble", {"script": script, "id": id, "disable": False})
     return format_result(_attach_source_metadata(result, resolved_path, used_encoding, len(script)))
+
+
 @threaded_tool()
 def status() -> str:
     """Full bridge state: process, architecture, DBK/DBVM, breakpoints, DBVM watches, AA scripts, and scan state."""
@@ -708,6 +1319,8 @@ def status() -> str:
             "allowed_file_roots_configured": bool(_get_allowed_file_roots()),
         }
     return format_result(result)
+
+
 @threaded_tool()
 def disconnect() -> str:
     """Close this MCP server's CE named-pipe handle immediately (normally auto-released after idle timeout)."""

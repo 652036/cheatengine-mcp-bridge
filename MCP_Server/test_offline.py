@@ -3091,6 +3091,224 @@ def test_large_object_scan_and_async_memscan():
           r_st2.get("rtti_cache_entries") == 0, (r_st1, r_cln, r_st2))
 
 
+def test_transport_and_payload_caps():
+    section("8. Transport, generate_signature, read_memory, and Lua payload caps")
+    execute, rt = build_runtime()
+    rt.execute("""
+        local tick = 1000
+        _G.__cap_tick = function() return tick end
+        _G.__cap_set_tick = function(v) tick = v end
+        _G.getTickCount = function() return tick end
+        _G.getOpenedProcessID = function() return 4242 end
+        _G.targetIs64Bit = function() return true end
+        _G.processMessages = function() tick = tick + 1 end
+
+        -- Fake memory for read_memory & generate_signature
+        local mem = {}
+        local base = 0x140001000
+        -- Unique instruction sequence at base (16 bytes)
+        local sigBytes = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xF9, 0x33, 0xDB, 0xC3 }
+        for i = 1, #sigBytes do
+            mem[base + i - 1] = sigBytes[i]
+        end
+        -- Duplicate first 5 bytes at base + 0x100 so 5-byte prefix is NOT unique, forcing extension
+        for i = 1, 5 do
+            mem[base + 0x100 + i - 1] = sigBytes[i]
+        end
+        mem[base + 0x105] = 0x90
+
+        _G.readBytes = function(addr, size, asTable)
+            local out = {}
+            for i = 0, size - 1 do
+                out[i + 1] = mem[addr + i] or 0xCC
+            end
+            return out
+        end
+        _G.getInstructionSize = function(addr)
+            if addr == base then return 5 end
+            if addr == base + 5 then return 1 end
+            if addr == base + 6 then return 4 end
+            return 1
+        end
+        _G.disassemble = function(addr)
+            if addr == base then return "140001000 - 48 89 5C 24 08 - mov [rsp+08],rbx" end
+            if addr == base + 5 then return "140001005 - 57 - push rdi" end
+            if addr == base + 6 then return "140001006 - 48 83 EC 20 - sub rsp,20" end
+            return string.format("%X - 90 - nop", addr)
+        end
+        _G.enumModules = function()
+            local mods = {}
+            for i = 1, 10 do
+                mods[i] = { Name = string.format("mod_%02d.dll", i), Address = 0x140000000 + (i - 1) * 0x100000, Is64Bit = true, PathToFile = "" }
+            end
+            return mods
+        end
+        _G.getModuleSize = function(name) return 0x10000 end
+        _G.enumMemoryRegions = function()
+            return {
+                { BaseAddress = base, RegionSize = 0x1000, Protect = 0x20, State = 0x1000 }
+            }
+        end
+        _G.__native_sig_calls = 0
+        _G.getUniqueAOB = function(addr)
+            _G.__native_sig_calls = _G.__native_sig_calls + 1
+            return "48 89 5C 24 08 57", 0
+        end
+        _G.getThreadlist = function(sl)
+            for i = 1, 8 do
+                sl[i - 1] = string.format("%X", 0x100 + i)
+                sl.Count = i
+            end
+        end
+        _G.createStringlist = function()
+            return { Count = 0, destroy = function() end }
+        end
+        _G.createStructure = function(name)
+            local elems = {}
+            for i = 0, 11 do
+                elems[i] = {
+                    Offset = i * 4,
+                    Name = "field_" .. (i + 1),
+                    Vartype = 2,
+                    Bytesize = 4,
+                    getValue = function(addr) return i end,
+                }
+            end
+            return {
+                Count = 12,
+                Element = elems,
+                autoGuess = function(addr, off, sz) end,
+                destroy = function() end,
+            }
+        end
+        _G.dbvm_watch_retrievelog = function(wid)
+            local out = {}
+            for i = 1, 10 do
+                out[i] = { RIP = 0x140001000 + i, RAX = i, hitcount = i }
+            end
+            return out
+        end
+        _G.dbvm_watch_disable = function(wid) return true end
+    """)
+
+    req_id = [0]
+    def call(method, params=None):
+        req_id[0] += 1
+        resp = execute(json.dumps({"jsonrpc": "2.0", "id": req_id[0], "method": method, "params": params or {}}))
+        return json.loads(resp)["result"]
+
+    # 1. read_memory omits `bytes` by default and includes it when include_bytes=true
+    r_rm_def = call("read_memory", {"address": "0x140001000", "size": 5})
+    check("read_memory omits bytes array by default",
+          r_rm_def.get("success") is True and "bytes" not in r_rm_def and r_rm_def.get("data") == "48 89 5C 24 08",
+          r_rm_def)
+    r_rm_inc = call("read_memory", {"address": "0x140001000", "size": 5, "include_bytes": True})
+    check("read_memory includes bytes array when include_bytes=true",
+          r_rm_inc.get("success") is True and r_rm_inc.get("bytes") == [0x48, 0x89, 0x5C, 0x24, 0x08],
+          r_rm_inc)
+
+    # 2. generate_signature default budgeted path (does NOT call native getUniqueAOB)
+    r_sig = call("generate_signature", {"address": "0x140001000", "min_bytes": 5, "max_bytes": 16, "time_budget_ms": 2000})
+    check("generate_signature finds unique signature without calling native getUniqueAOB",
+          r_sig.get("success") is True and r_sig.get("method") == "budgeted" and
+          6 <= r_sig.get("byte_count", 0) <= 16 and rt.globals()["__native_sig_calls"] == 0,
+          (r_sig, rt.globals()["__native_sig_calls"]))
+
+    # Explicit use_native=true calls getUniqueAOB
+    r_sig_nat = call("generate_signature", {"address": "0x140001000", "use_native": True})
+    check("generate_signature with use_native=true invokes native getUniqueAOB",
+          r_sig_nat.get("success") is True and r_sig_nat.get("method") == "native" and rt.globals()["__native_sig_calls"] == 1,
+          (r_sig_nat, rt.globals()["__native_sig_calls"]))
+
+    # Time budget exhaustion stops cleanly (simulate tick jump during readBytes)
+    rt.execute("""
+        local orig_rb = _G.readBytes
+        _G.__orig_rb_sig = orig_rb
+        _G.readBytes = function(addr, size, asTable)
+            _G.__cap_set_tick(_G.__cap_tick() + 200)
+            return orig_rb(addr, size, asTable)
+        end
+    """)
+    r_sig_to = call("generate_signature", {"address": "0x140001000", "min_bytes": 5, "max_bytes": 16, "time_budget_ms": 100})
+    rt.execute("_G.readBytes = _G.__orig_rb_sig")
+    check("generate_signature reports timed_out when time budget expires",
+          r_sig_to.get("success") is False and r_sig_to.get("timed_out") is True, r_sig_to)
+
+    # Shutdown flag cancels generate_signature
+    rt.execute("_G.__CE_MCP_BRIDGE_STATE.shutdownRequested = true")
+    r_sig_ab = call("generate_signature", {"address": "0x140001000"})
+    rt.execute("_G.__CE_MCP_BRIDGE_STATE.shutdownRequested = false")
+    check("generate_signature aborts when shutdownRequested is set",
+          r_sig_ab.get("success") is False and "shutdown" in r_sig_ab.get("error", "").lower(), r_sig_ab)
+
+    # 3. enum_modules pagination & truncation
+    r_mods = call("enum_modules", {"max": 3, "offset": 2})
+    check("enum_modules paginates with max/offset and reports total_modules & truncated",
+          r_mods.get("success") is True and r_mods.get("count") == 3 and
+          r_mods.get("total_modules") == 10 and r_mods.get("truncated") is True and
+          r_mods["modules"][0]["name"] == "mod_03.dll", r_mods)
+
+    # 4. get_thread_list pagination & truncation
+    r_thr = call("get_thread_list", {"max": 3, "offset": 4})
+    check("get_thread_list paginates with max/offset and reports total_threads & truncated",
+          r_thr.get("success") is True and r_thr.get("count") == 3 and
+          r_thr.get("total_threads") == 8 and r_thr.get("truncated") is True and
+          r_thr["threads"][0]["id_hex"] == "105", r_thr)
+
+    # 5. dissect_structure pagination & truncation
+    r_st = call("dissect_structure", {"address": "0x140001000", "size": 64, "max_elements": 4, "offset": 3})
+    check("dissect_structure paginates with max_elements/offset and reports total_elements & truncated",
+          r_st.get("success") is True and r_st.get("element_count") == 4 and
+          r_st.get("total_elements") == 12 and r_st.get("truncated") is True and
+          r_st["elements"][0]["name"] == "field_4", r_st)
+
+    # 6. get_breakpoint_hits pagination & truncation
+    call("list_breakpoints")  # initialize bp process context
+    rt.execute('''
+        local hits = {}
+        for i = 1, 7 do hits[i] = { index = i, address = "0x140001000" } end
+        _G.__CE_MCP_BRIDGE_STATE.breakpoints["bp_cap"] = {
+            id = "bp_cap", address = 0x140001000, active = true, process_id = 4242, generation = 1
+        }
+        _G.__CE_MCP_BRIDGE_STATE.breakpoint_hits["bp_cap"] = hits
+    ''')
+    r_bph = call("get_breakpoint_hits", {"id": "bp_cap", "max_hits": 2, "offset": 3})
+    check("get_breakpoint_hits paginates with max_hits/offset and reports total_hits & truncated",
+          r_bph.get("success") is True and r_bph.get("count") == 2 and
+          r_bph.get("total_hits") == 7 and r_bph.get("truncated") is True and
+          r_bph["hits"][0]["index"] == 4, r_bph)
+
+    # 7. stop_dbvm_watch max_results cap & total_entries
+    rt.execute('''
+        _G.__CE_MCP_BRIDGE_STATE.active_watches["0x140001000"] = {
+            id = 1, virtual = 0x140001000, physical = 0x20001000, mode = "w", max_entries = 100, start_time = os.time()
+        }
+    ''')
+    r_dbvm = call("stop_dbvm_watch", {"address": "0x140001000", "max_results": 3})
+    check("stop_dbvm_watch caps results with max_results and reports total_entries & truncated",
+          r_dbvm.get("success") is True and r_dbvm.get("hit_count") == 3 and
+          r_dbvm.get("total_entries") == 10 and r_dbvm.get("truncated") is True, r_dbvm)
+
+    # 8. evaluate_lua max_result_bytes truncation (string & table)
+    r_ev_str = call("evaluate_lua", {"code": "return string.rep('A', 2000)", "max_result_bytes": 1024})
+    check("evaluate_lua truncates oversized string result at max_result_bytes",
+          r_ev_str.get("success") is True and r_ev_str.get("truncated") is True and
+          r_ev_str.get("max_result_bytes") == 1024 and len(r_ev_str.get("result", "")) <= 1024, r_ev_str)
+
+    r_ev_tbl = call("evaluate_lua", {"code": "local t = {}; for i=1,200 do t[i] = string.rep('B', 20) end; return t", "serialize_result": True, "max_result_bytes": 1024})
+    check("evaluate_lua truncates oversized serialized table at max_result_bytes",
+          r_ev_tbl.get("success") is True and r_ev_tbl.get("truncated") is True and
+          r_ev_tbl.get("max_result_bytes") == 1024 and isinstance(r_ev_tbl.get("result"), list) and
+          len(json.dumps(r_ev_tbl["result"])) <= 1100, r_ev_tbl)
+
+    # 9. PipeWorker post-disconnect sleep is 10ms (not 50ms)
+    src = open(BRIDGE, encoding="utf-8").read()
+    check("PipeWorker post-disconnect sleep reduced to 10ms",
+          "if not thread.Terminated and serverState.workerGeneration == generation then sleep(10) end" in src
+          and "if not thread.Terminated and serverState.workerGeneration == generation then sleep(50) end" not in src,
+          "checked PipeWorker post-disconnect sleep")
+
+
 def main():
     print("=" * 70)
     print("CE MCP Bridge - offline regression tests (no Cheat Engine required)")
@@ -3103,6 +3321,7 @@ def main():
     test_optimizations_and_edge_fixes()
     test_bridge_hardening_regressions()
     test_large_object_scan_and_async_memscan()
+    test_transport_and_payload_caps()
 
     print("\n" + "=" * 70)
     print("%d checks, %d failed" % (CHECKS, len(FAILURES)))
