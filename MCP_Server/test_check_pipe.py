@@ -577,5 +577,93 @@ class FileAndSummaryTests(unittest.TestCase):
             self.assertEqual(decoded["result"]["pad"], "x" * 100000)
 
 
+class ImportAndBackoffTests(unittest.TestCase):
+    def test_missing_pywin32_raises_importerror_on_import_and_exits_2_as_cli(self):
+        import subprocess
+        script_dir = str(Path(check_pipe.__file__).resolve().parent)
+        # 1. Importing check_pipe without pywin32 must raise ImportError (not sys.exit(2))
+        import_code = (
+            "import builtins, sys\n"
+            "real_import = builtins.__import__\n"
+            "def blocked(name, *a, **kw):\n"
+            "    if name in ('win32file', 'win32pipe', 'win32api', 'win32con', 'win32event', 'pywintypes', 'winerror'):\n"
+            "        raise ImportError(f'blocked {name}')\n"
+            "    return real_import(name, *a, **kw)\n"
+            "builtins.__import__ = blocked\n"
+            f"sys.path.insert(0, {script_dir!r})\n"
+            "try:\n"
+            "    import check_pipe\n"
+            "except ImportError:\n"
+            "    sys.exit(0)\n"
+            "sys.exit(99)\n"
+        )
+        proc_imp = subprocess.run([sys.executable, "-c", import_code], capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc_imp.returncode, 0, proc_imp.stderr)
+
+        # 2. Running check_pipe.py as __main__ without pywin32 prints install hint and exits 2
+        cli_code = (
+            "import builtins, runpy, sys\n"
+            "real_import = builtins.__import__\n"
+            "def blocked(name, *a, **kw):\n"
+            "    if name in ('win32file', 'win32pipe', 'win32api', 'win32con', 'win32event', 'pywintypes', 'winerror'):\n"
+            "        raise ImportError(f'blocked {name}')\n"
+            "    return real_import(name, *a, **kw)\n"
+            "builtins.__import__ = blocked\n"
+            f"runpy.run_path({str(Path(check_pipe.__file__).resolve())!r}, run_name='__main__')\n"
+        )
+        proc_cli = subprocess.run([sys.executable, "-c", cli_code], capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc_cli.returncode, 2, (proc_cli.returncode, proc_cli.stdout, proc_cli.stderr))
+        self.assertIn("pywin32", proc_cli.stderr)
+
+    def test_connect_uses_capped_exponential_backoff_and_respects_cancel_event(self):
+        client = check_pipe.PipeClient(r"\\.\pipe\CE_BACKOFF_TEST", connect_wait_ms=2000)
+        now = 100.0
+        wait_slices = []
+        sleeps = []
+
+        busy = check_pipe.pywintypes.error(check_pipe.ERROR_PIPE_BUSY, "CreateFile", "busy")
+        missing = check_pipe.pywintypes.error(check_pipe.ERROR_FILE_NOT_FOUND, "CreateFile", "missing")
+        seq = [busy, busy, busy, busy, missing, missing, missing, missing, "OK_HANDLE"]
+        idx = [0]
+
+        def fake_cf(*_args):
+            item = seq[idx[0]]
+            idx[0] += 1
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        def fake_wnp(_name, ms):
+            nonlocal now
+            wait_slices.append(ms)
+            now += ms / 1000.0
+
+        def fake_sleep(sec):
+            nonlocal now
+            sleeps.append(round(sec * 1000))
+            now += sec
+
+        with patch.object(check_pipe.time, "monotonic", side_effect=lambda: now), \
+             patch.object(check_pipe.time, "sleep", side_effect=fake_sleep), \
+             patch.object(check_pipe.win32file, "CreateFile", side_effect=fake_cf), \
+             patch.object(check_pipe.win32pipe, "WaitNamedPipe", side_effect=fake_wnp), \
+             patch.object(client, "_verify_pipe_server_identity", return_value=True):
+            ok = client.connect(connect_wait_ms=2000)
+        self.assertTrue(ok)
+        self.assertEqual(wait_slices, [50, 100, 200, 200])
+        self.assertEqual(sleeps, [10, 20, 40, 50])
+        client.handle = None
+
+        # Pre-set cancel_event must abort immediately without sleeping
+        cancel = threading.Event()
+        cancel.set()
+        with patch.object(check_pipe.win32file, "CreateFile", side_effect=missing), \
+             patch.object(check_pipe.time, "sleep") as slp:
+            ok2 = client.connect(connect_wait_ms=2000, cancel_event=cancel)
+        self.assertFalse(ok2)
+        self.assertIn("cancelled", client.last_connect_error.lower())
+        slp.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
