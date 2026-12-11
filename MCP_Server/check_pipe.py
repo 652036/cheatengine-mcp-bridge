@@ -5,7 +5,7 @@
 
 Requires only stdlib + pywin32 (deliberately not the `mcp` package).
 """
-import argparse, json, os, re, stat, struct, sys, time
+import argparse, codecs, json, os, re, stat, struct, sys, time
 from pathlib import Path
 
 try:
@@ -546,7 +546,7 @@ class PipeClient:
             raise ValueError(f"Request too large: {len(req_json)} bytes (limit < {max_req} bytes)")
         return _PACK_U32(len(req_json)) + req_json
 
-    def _exchange_frame(self, frame, expected_id, deadline, *, max_response_bytes=None):
+    def _exchange_frame_raw(self, frame, deadline, *, max_response_bytes=None):
         self._write(frame, deadline=deadline)
         resp_len = _UNPACK_U32(self._read(4, deadline=deadline))[0]
         if resp_len == 0:
@@ -554,9 +554,12 @@ class PipeClient:
         max_resp = MAX_RESPONSE_BYTES if max_response_bytes is None else max_response_bytes
         if resp_len > max_resp:
             raise ConnectionError(f"Response too large: {resp_len} bytes (limit {max_resp}). Ask for less data, e.g. a smaller 'max'/'count'/'size'.")
-        raw = self._read(resp_len, deadline=deadline)
+        return self._read(resp_len, deadline=deadline)
+
+    @staticmethod
+    def _parse_response_frame(raw, expected_id):
         try:
-            response = _DECODE_JSON(raw.decode("utf-8", errors="replace"))
+            response = _DECODE_JSON(codecs.utf_8_decode(raw, "replace")[0])
         except json.JSONDecodeError as exc:
             raise ConnectionError(f"Invalid JSON received from CE: {exc}") from exc
         if not isinstance(response, dict):
@@ -566,6 +569,25 @@ class PipeClient:
         if not ((type(resp_id) is int and resp_id == expected_id) or (has_error and resp_id is None)):
             raise ConnectionError(f"Mismatched response id from CE (expected {expected_id}, got {resp_id})")
         return response, has_error
+
+    @staticmethod
+    def _extract_raw_result(raw, expected_id):
+        """Return UTF-8 JSON slice of 'result' in O(1) for canonical frames, or None to fall back."""
+        if type(expected_id) is not int:
+            return None
+        prefix = f'{{"jsonrpc":"2.0","id":{expected_id},"result":'.encode("ascii")
+        plen = len(prefix)
+        n = len(raw)
+        if n <= plen + 1 or raw[-1] != 125 or not raw.startswith(prefix):
+            return None
+        first, last = raw[plen], raw[-2]
+        if (first == 123 and last == 125) or (first == 91 and last == 93):
+            return codecs.utf_8_decode(memoryview(raw)[plen:-1], "replace")[0]
+        return None
+
+    def _exchange_frame(self, frame, expected_id, deadline, *, max_response_bytes=None):
+        raw = self._exchange_frame_raw(frame, deadline, max_response_bytes=max_response_bytes)
+        return self._parse_response_frame(raw, expected_id)
 
     def call(self, method, params=None, timeout_ms=None):
         deadline = time.monotonic() + (self.timeout_ms if timeout_ms is None else max(1, int(timeout_ms))) / 1000.0

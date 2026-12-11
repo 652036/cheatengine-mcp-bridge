@@ -576,6 +576,53 @@ class FileAndSummaryTests(unittest.TestCase):
             decoded = json.loads(body.decode("utf-8", errors="replace"))
             self.assertEqual(decoded["result"]["pad"], "x" * 100000)
 
+    def test_extract_raw_result_fast_path_and_fallbacks(self):
+        obj_frame = b'{"jsonrpc":"2.0","id":7,"result":{"success":true,"items":[1,2,3]}}'
+        arr_frame = bytearray(b'{"jsonrpc":"2.0","id":7,"result":[{"a":1},{"b":"ok"}]}')
+        with patch.object(check_pipe, "_DECODE_JSON", side_effect=AssertionError("should not decode")):
+            self.assertEqual(
+                check_pipe.PipeClient._extract_raw_result(obj_frame, 7),
+                '{"success":true,"items":[1,2,3]}',
+            )
+            self.assertEqual(
+                check_pipe.PipeClient._extract_raw_result(arr_frame, 7),
+                '[{"a":1},{"b":"ok"}]',
+            )
+
+        # Non-canonical key order, error envelope, mismatched id, bool id, primitive result, truncated -> None
+        for frame, expected_id in (
+            (b'{"id":7,"jsonrpc":"2.0","result":{"success":true}}', 7),
+            (b'{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"not found"}}', 7),
+            (b'{"jsonrpc":"2.0","id":8,"result":{"success":true}}', 7),
+            (b'{"jsonrpc":"2.0","id":1,"result":{"success":true}}', True),
+            (b'{"jsonrpc":"2.0","id":7,"result":"plain"}', 7),
+            (b'{"jsonrpc":"2.0","id":7,"result":123}', 7),
+            (b'{"jsonrpc":"2.0","id":7,"result":{"unterminated":1', 7),
+            (b'not-json', 7),
+        ):
+            with self.subTest(frame=frame, expected_id=expected_id):
+                self.assertIsNone(check_pipe.PipeClient._extract_raw_result(frame, expected_id))
+
+    def test_exchange_frame_raw_and_parse_response_frame_validation(self):
+        client = check_pipe.PipeClient()
+        client.handle = object()
+        body = b'{"jsonrpc":"2.0","id":3,"result":{"ok":true}}'
+        with patch.object(client, "_write") as write, \
+             patch.object(client, "_read", side_effect=[struct.pack("<I", len(body)), bytearray(body)]):
+            raw = client._exchange_frame_raw(b"\x04\x00\x00\x00{}", time.monotonic() + 5.0)
+        write.assert_called_once()
+        self.assertEqual(raw, body)
+        parsed, has_error = client._parse_response_frame(raw, 3)
+        self.assertFalse(has_error)
+        self.assertEqual(parsed["result"], {"ok": True})
+
+        with self.assertRaisesRegex(ConnectionError, "Invalid JSON"):
+            client._parse_response_frame(b"{bad", 3)
+        with self.assertRaisesRegex(ConnectionError, "expected object"):
+            client._parse_response_frame(b"[1,2]", 3)
+        with self.assertRaisesRegex(ConnectionError, "Mismatched response id"):
+            client._parse_response_frame(b'{"jsonrpc":"2.0","id":99,"result":{"ok":true}}', 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

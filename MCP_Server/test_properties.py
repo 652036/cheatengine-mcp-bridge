@@ -3670,6 +3670,73 @@ class LuaBridgePropertyMixin:
 
         run_property(self._pname("lua_auth_write_pointers_hardening"), gen, check, cases=max(DEFAULT_CASES, 150))
 
+    # ------------------------------------------------------------------
+    # 19b. Bounded stop_dbvm_watch pagination & deterministic encodeResponse framing
+    # ------------------------------------------------------------------
+    def test_prop_bounded_dbvm_stop_and_canonical_framing(self):
+        def gen(rng: random.Random, idx: int):
+            buf_n = rng.choice([0, 1, 5, 50]) if idx % 3 == 0 else rng.randint(0, 60)
+            final_n = rng.choice([0, 1, 10, 120]) if idx % 4 == 0 else rng.randint(0, 120)
+            max_results = rng.choice([-5, 0, 1, 10, 50, 200, 99999])
+            offset = rng.choice([-3, 0, 1, 15, 80, 300])
+            req_id = rng.randint(1, 100000)
+            return {
+                "buf_n": buf_n, "final_n": final_n,
+                "max_results": max_results, "offset": offset, "req_id": req_id,
+            }
+
+        def check(case):
+            self.env.reset_state()
+            buf_n, final_n = case["buf_n"], case["final_n"]
+            self.env.rt.execute(f"""
+                _G.dbk_initialized = function() return true end
+                _G.dbvm_initialized = function() return true end
+                _G.dbk_getPhysicalAddress = function() return 0x123000 end
+                _G.dbvm_watch_writes = function() return 55 end
+                _G.dbvm_watch_disable = function() _G.__prop_dbvm_disabled = true; return true end
+                _G.disassemble = function() return "nop" end
+                _G.__prop_dbvm_disabled = false
+                local buf, fin = {{}}, {{}}
+                for i = 1, {buf_n} do buf[i] = {{ RIP = 0x401000, RAX = i }} end
+                for i = 1, {final_n} do fin[i] = {{ RIP = 0x401004, RAX = {buf_n} + i }} end
+                local n = 0
+                _G.dbvm_watch_retrievelog = function()
+                    n = n + 1
+                    if n == 1 then return buf end
+                    return fin
+                end
+            """)
+            self.env.call("start_dbvm_watch", {"address": "0x402000", "mode": "w"})
+            self.env.call("poll_dbvm_watch", {"address": "0x402000", "clear": False, "max_results": 1})
+            raw_ret = self.env.rt.globals()["__CE_MCP_BRIDGE_DISPATCHER"](json.dumps({
+                "jsonrpc": "2.0", "id": case["req_id"], "auth_token": self.env.rt.globals()["CE_MCP_AUTH_TOKEN"],
+                "method": "stop_dbvm_watch",
+                "params": {"address": "0x402000", "max_results": case["max_results"], "offset": case["offset"]},
+            }))
+            raw_str = raw_ret[0] if isinstance(raw_ret, tuple) else raw_ret
+            expected_prefix = f'{{"jsonrpc":"2.0","id":{case["req_id"]},"result":'
+            assert raw_str.startswith(expected_prefix) and raw_str.endswith("}"), raw_str[:80]
+            res = json.loads(raw_str)["result"]
+            total = buf_n + final_n
+            clamped_max = max(1, min(10000, case["max_results"]))
+            clamped_off = max(0, case["offset"])
+            exp_count = max(0, min(total, clamped_off + clamped_max) - clamped_off)
+            exp_trunc = (clamped_off + clamped_max) < total
+            assert res["success"] is True, res
+            assert res["total_hits"] == total, (res, total)
+            assert res["offset"] == clamped_off, (res, clamped_off)
+            assert res["max_results"] == clamped_max, (res, clamped_max)
+            assert res["hit_count"] == exp_count == len(res["hits"]), (res, exp_count)
+            assert res["truncated"] is exp_trunc, (res, exp_trunc)
+            if exp_count > 0:
+                assert res["hits"][0]["hit_number"] == clamped_off + 1, res["hits"][0]
+                assert int(res["hits"][0]["registers"]["RAX"], 16) == clamped_off + 1, res["hits"][0]
+                assert res["hits"][-1]["hit_number"] == clamped_off + exp_count, res["hits"][-1]
+            assert self.env.rt.globals()["__prop_dbvm_disabled"] is True
+            assert self.env.rt.eval("next(_G.__CE_MCP_BRIDGE_STATE.active_watches) == nil") is True
+
+        run_property(self._pname("bounded_dbvm_stop_and_canonical_framing"), gen, check, cases=DEFAULT_CASES)
+
 
 # Instantiate Lua bridge property suite for BOTH Lua 5.4 and Lua 5.3!
 def _make_lua_testcase(lua_attr: str, class_name: str):

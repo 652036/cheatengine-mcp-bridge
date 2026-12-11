@@ -834,6 +834,98 @@ class HardeningAndValidationTests(unittest.TestCase):
             self.assertEqual(send.call_args.args[1]["time_budget_ms"], 0)
             self.assertIsNone(send.call_args.kwargs["timeout_ms"])
 
+    def test_lock_released_before_json_extraction_and_parsing(self):
+        client = server.CEBridgeClient()
+        client.handle = object()
+        body = b'{"jsonrpc":"2.0","id":1,"result":{"success":true,"items":[1,2,3]}}'
+        lock_states = []
+
+        orig_extract = client._extract_raw_result
+        def observe_extract(raw, expected_id):
+            lock_states.append(("extract", client._lock.locked()))
+            return orig_extract(raw, expected_id)
+
+        orig_parse = client._parse_response_frame
+        def observe_parse(raw, expected_id):
+            lock_states.append(("parse", client._lock.locked()))
+            return orig_parse(raw, expected_id)
+
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "_write"), \
+             patch.object(client, "_read", side_effect=[len(body).to_bytes(4, "little"), bytearray(body)]), \
+             patch.object(client, "_extract_raw_result", side_effect=observe_extract):
+            raw_out = client.send_command("scan_objects", {}, max_retries=1, raw=True)
+        self.assertEqual(raw_out, '{"success":true,"items":[1,2,3]}')
+
+        body2 = b'{"jsonrpc":"2.0","id":2,"result":{"success":true,"items":[1,2,3]}}'
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "_write"), \
+             patch.object(client, "_read", side_effect=[len(body2).to_bytes(4, "little"), bytearray(body2)]), \
+             patch.object(client, "_parse_response_frame", side_effect=observe_parse):
+            dict_out = client.send_command("status", {}, max_retries=1, raw=False)
+        self.assertEqual(dict_out, {"success": True, "items": [1, 2, 3]})
+        self.assertEqual(lock_states, [("extract", False), ("parse", False)])
+
+    def test_raw_passthrough_equivalence_and_fallbacks(self):
+        client = server.CEBridgeClient()
+        client.handle = object()
+
+        # 1. Canonical frame: raw=True skips _DECODE_JSON and matches format_result(raw=False)
+        canonical = b'{"jsonrpc":"2.0","id":1,"result":{"success":true,"n":42}}'
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "_write"), \
+             patch.object(client, "_read", side_effect=[len(canonical).to_bytes(4, "little"), bytearray(canonical)]), \
+             patch.object(server._pipe, "_DECODE_JSON", side_effect=AssertionError("should bypass decode")):
+            raw_res = server.format_result(client.send_command("ping", max_retries=1, raw=True))
+        canonical2 = b'{"jsonrpc":"2.0","id":2,"result":{"success":true,"n":42}}'
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "_write"), \
+             patch.object(client, "_read", side_effect=[len(canonical2).to_bytes(4, "little"), bytearray(canonical2)]):
+            decoded_res = server.format_result(client.send_command("ping", max_retries=1, raw=False))
+        self.assertEqual(raw_res, decoded_res)
+
+        # 2. Non-canonical key order falls back cleanly
+        non_canon = b'{"id":3,"jsonrpc":"2.0","result":{"success":true,"k":"v"}}'
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "_write"), \
+             patch.object(client, "_read", side_effect=[len(non_canon).to_bytes(4, "little"), non_canon]):
+            self.assertEqual(json.loads(server.format_result(client.send_command("ping", max_retries=1, raw=True))), {"success": True, "k": "v"})
+
+        # 3. Error envelope in raw mode normalizes identically
+        err_frame = b'{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"Method not found","data":{"x":1}}}'
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "_write"), \
+             patch.object(client, "_read", side_effect=[len(err_frame).to_bytes(4, "little"), err_frame]):
+            err_out = client.send_command("ping", max_retries=1, raw=True)
+        self.assertEqual(err_out, {"success": False, "error": "Method not found", "error_code": -32601, "error_data": {"x": 1}})
+
+        # 4. Mismatched id in raw mode raises ConnectionError and closes handle
+        bad_id = b'{"jsonrpc":"2.0","id":999,"result":{"success":true}}'
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "_write"), \
+             patch.object(client, "_read", side_effect=[len(bad_id).to_bytes(4, "little"), bad_id]), \
+             patch.object(client, "close", side_effect=lambda: setattr(client, "handle", None)) as close:
+            with self.assertRaisesRegex(ConnectionError, "Mismatched response id"):
+                client.send_command("ping", max_retries=1, raw=True)
+        close.assert_called()
+        self.assertIsNone(client.handle)
+
+    def test_stop_dbvm_watch_clamping_and_raw_forwarding_flags(self):
+        with patch.object(server.ce_client, "send_command", return_value={"success": True}) as send:
+            server.stop_dbvm_watch("0x401000")
+            self.assertEqual(send.call_args.args, ("stop_dbvm_watch", {"address": "0x401000", "max_results": 1000, "offset": 0}))
+            self.assertTrue(send.call_args.kwargs.get("raw"))
+
+            server.stop_dbvm_watch("0x401000", max_results=0, offset=-10)
+            self.assertEqual(send.call_args.args[1], {"address": "0x401000", "max_results": 1, "offset": 0})
+
+            server.stop_dbvm_watch("0x401000", max_results=999999, offset=2500)
+            self.assertEqual(send.call_args.args[1], {"address": "0x401000", "max_results": 10000, "offset": 2500})
+
+            # Mutating tool status must NOT pass raw=True
+            server.status()
+            self.assertFalse(send.call_args.kwargs.get("raw", False))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

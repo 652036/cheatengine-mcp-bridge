@@ -3091,6 +3091,148 @@ def test_large_object_scan_and_async_memscan():
           r_st2.get("rtti_cache_entries") == 0, (r_st1, r_cln, r_st2))
 
 
+def test_raw_framing_byte_estimator_and_bounded_dbvm_stop():
+    section("[perf] deterministic encodeResponse framing, single-pass scan_objects estimator & bounded stop_dbvm_watch")
+    src = open(BRIDGE, encoding="utf-8").read()
+    marker = "json.encode = encode"
+    inst = """json.encode = function(v)
+        _G.__OFFLINE_JSON_ENCODE_CALLS = (_G.__OFFLINE_JSON_ENCODE_CALLS or 0) + 1
+        return encode(v)
+    end"""
+    src_inst = src.replace(marker, inst, 1)
+    cut = src_inst.index("-- THREAD-BASED PIPE SERVER")
+
+    rt = LUA.LuaRuntime(unpack_returned_tuples=True)
+    rt.execute("""
+        _G.CE_MCP_AUTH_TOKEN = "offline-perf-token"
+        _G.getOpenedProcessID = function() return 4242 end
+        _G.targetIs64Bit = function() return true end
+        _G.getTickCount = function() return _G.__perf_tick or 1000 end
+        _G.processMessages = function() _G.__perf_pm = (_G.__perf_pm or 0) + 1 end
+        _G.enumModules = function() return {} end
+        _G.enumMemoryRegions = function()
+            return { { BaseAddress = 0x20000, RegionSize = 0x10000, State = 0x1000, Protect = 0x04 } }
+        end
+        _G.getAddressSafe = function(s)
+            local h = tostring(s):match("^0[xX](%x+)$")
+            return h and tonumber(h, 16) or tonumber(s)
+        end
+        _G.getRTTIClassName = function() return nil end
+        _G.disassemble = function() return "mov [rax],edx" end
+        _G.dbk_initialized = function() return true end
+        _G.dbvm_initialized = function() return true end
+        _G.dbk_getPhysicalAddress = function() return 0x12345000 end
+        _G.dbvm_watch_writes = function() return 99 end
+        _G.dbvm_watch_disable = function() _G.__perf_disabled = (_G.__perf_disabled or 0) + 1; return true end
+        _G.readQword = function(addr) if addr == 0x510000 then return 0x500000 end; return 0 end
+        _G.readPointer = _G.readQword
+        _G.readBytes = function(addr, size, asTable)
+            local t = {}
+            for i = 1, size do t[i] = 0 end
+            if addr == 0x500000 then
+                -- Table of 6 pointers: 0x20000, 0x20100, ..., 0x20500
+                for idx = 0, 5 do
+                    local ptr = 0x20000 + idx * 0x100
+                    for b = 0, 7 do t[idx * 8 + b + 1] = (ptr >> (b * 8)) & 0xFF end
+                end
+            elseif addr == 0x510000 then
+                -- Chunk pointers array pointing to chunk at 0x500000
+                local ptr = 0x500000
+                for b = 0, 7 do t[b + 1] = (ptr >> (b * 8)) & 0xFF end
+            elseif addr >= 0x20000 and addr < 0x30000 then
+                -- Place dword 0x11223344 at 0x20000, 0x20100, ..., 0x20500
+                for idx = 0, 5 do
+                    local off = (0x20000 + idx * 0x100) - addr
+                    if off >= 0 and (off + 4) <= size then
+                        t[off + 1], t[off + 2], t[off + 3], t[off + 4] = 0x44, 0x33, 0x22, 0x11
+                    end
+                end
+            end
+            return t
+        end
+    """)
+    rt.execute(src_inst[:cut])
+    dispatch = rt.globals()["__CE_MCP_BRIDGE_DISPATCHER"]
+
+    def raw_call(method, params=None, req_id=1):
+        rt.globals()["__OFFLINE_JSON_ENCODE_CALLS"] = 0
+        raw_ret = dispatch(json.dumps({
+            "jsonrpc": "2.0", "id": req_id, "auth_token": "offline-perf-token",
+            "method": method, "params": params or {},
+        }))
+        resp_str = raw_ret[0] if isinstance(raw_ret, tuple) else raw_ret
+        return resp_str, rt.globals()["__OFFLINE_JSON_ENCODE_CALLS"]
+
+    # 1. Deterministic outer JSON-RPC framing
+    ping_raw, ping_enc = raw_call("ping", {}, req_id=42)
+    check("encodeResponse emits deterministic canonical prefix/suffix for normal responses",
+          ping_raw.startswith('{"jsonrpc":"2.0","id":42,"result":') and ping_raw.endswith("}") and ping_enc == 1,
+          (ping_raw[:60], ping_enc))
+
+    # 2. scan_objects calls json.encode ONLY ONCE per dispatch and obeys max_response_bytes across all 5 modes with 6x escaped control chars
+    ctrl_key = "\x01" * 100  # 100 raw bytes -> 600 escaped bytes in JSON
+    rt.execute("""
+        _G.__CE_MCP_BRIDGE_STATE.scan_pid = 4242
+        _G.__CE_MCP_BRIDGE_STATE.scan_foundlist = {
+            getCount = function() return 6 end,
+            getAddress = function(i) return string.format("%X", 0x20000 + i * 0x100) end,
+            getValue = function() return "287454020" end,
+        }
+    """)
+    mode_specs = [
+        ("addresses", {"mode": "addresses", "addresses": [hex(0x20000 + i * 0x100) for i in range(6)]}),
+        ("table", {"mode": "table", "table_address": "0x500000", "count": 6, "stride": 8, "deref": True}),
+        ("chunked_table", {"mode": "chunked_table", "chunks_address": "0x510000", "count": 6, "chunk_elements": 6, "stride": 8, "deref": True}),
+        ("foundlist", {"mode": "foundlist"}),
+        ("memory", {"mode": "memory", "start_address": "0x20000", "size": 0x600, "alignment": 16,
+                    "filters": [{"offset": 0, "type": "dword", "op": "eq", "value": 0x11223344}]}),
+    ]
+    for mode_name, base_params in mode_specs:
+        p = dict(base_params)
+        p.update({
+            "extract": [{"name": ctrl_key, "offset": 0, "type": "dword"}],
+            "max_response_bytes": 1200,
+            "limit": 10,
+        })
+        resp_str, enc_calls = raw_call("scan_objects", p, req_id=7)
+        res = json.loads(resp_str)["result"]
+        check(f"scan_objects ({mode_name}) calls json.encode once and caps 6x escaped control chars",
+              enc_calls == 1 and res.get("success") is True and res.get("count") == 1 and res.get("response_size_capped") is True,
+              (mode_name, enc_calls, res))
+
+    # 3. Bounded stop_dbvm_watch: virtual indexing, max_results, offset, total_hits, truncated, processMessages pump, buffer cleanup
+    rt.execute("""
+        _G.__perf_buf = {}
+        for i = 1, 200 do _G.__perf_buf[i] = { RIP = 0x401000, RAX = i } end
+        _G.__perf_final = {}
+        for i = 1, 1500 do _G.__perf_final[i] = { RIP = 0x401004, RAX = 200 + i } end
+        local n = 0
+        _G.dbvm_watch_retrievelog = function()
+            n = n + 1
+            if n == 1 then return _G.__perf_buf end
+            return _G.__perf_final
+        end
+        local ticks = 1000
+        _G.getTickCount = function() ticks = ticks + 30; return ticks end
+    """)
+    raw_call("start_dbvm_watch", {"address": "0x402000", "mode": "w"}, req_id=10)
+    raw_call("poll_dbvm_watch", {"address": "0x402000", "clear": False, "max_results": 1}, req_id=11)
+    rt.globals()["__perf_pm"] = 0
+    rt.globals()["__perf_disabled"] = 0
+    stop_raw, _ = raw_call("stop_dbvm_watch", {"address": "0x402000", "max_results": 250, "offset": 150}, req_id=12)
+    stop_res = json.loads(stop_raw)["result"]
+    active_left = rt.eval("next(_G.__CE_MCP_BRIDGE_STATE.active_watches) == nil")
+    check("stop_dbvm_watch bounds window across buffered+final logs with offset/max_results/total_hits/truncated",
+          stop_res.get("success") is True and stop_res.get("hit_count") == 250 and
+          stop_res.get("total_hits") == 1700 and stop_res.get("offset") == 150 and
+          stop_res.get("max_results") == 250 and stop_res.get("truncated") is True and
+          stop_res["hits"][0]["hit_number"] == 151 and stop_res["hits"][0]["registers"]["RAX"] == "0x00000097" and
+          stop_res["hits"][50]["hit_number"] == 201 and stop_res["hits"][50]["registers"]["RAX"] == "0x000000C9" and
+          rt.globals()["__perf_pm"] > 0 and rt.globals()["__perf_disabled"] == 1 and active_left,
+          (stop_res.get("hit_count"), stop_res.get("total_hits"), stop_res.get("truncated"),
+           rt.globals()["__perf_pm"], rt.globals()["__perf_disabled"], active_left))
+
+
 def main():
     print("=" * 70)
     print("CE MCP Bridge - offline regression tests (no Cheat Engine required)")
@@ -3103,6 +3245,7 @@ def main():
     test_optimizations_and_edge_fixes()
     test_bridge_hardening_regressions()
     test_large_object_scan_and_async_memscan()
+    test_raw_framing_byte_estimator_and_bounded_dbvm_stop()
 
     print("\n" + "=" * 70)
     print("%d checks, %d failed" % (CHECKS, len(FAILURES)))

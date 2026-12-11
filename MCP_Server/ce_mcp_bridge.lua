@@ -2706,7 +2706,7 @@ do
             end
         end
 
-        local extractors, extractMinOff, extractMaxEnd = {}, nil, nil
+        local extractors, fieldKeyBytes, extractMinOff, extractMaxEnd = {}, {}, nil, nil
         if params.extract ~= nil then
             local count, listErr = boundedArrayLength(params.extract, "extract", 32)
             if not count then return nil, listErr end
@@ -2714,6 +2714,16 @@ do
                 if type(raw) ~= "table" then return nil, "extract[" .. idx .. "] must be an object" end
                 local off = parseIntegerValue(raw.offset); if off == nil then return nil, "extract[" .. idx .. "] requires integer offset" end
                 local ftype, name = tostring(raw.type or "dword"):lower(), tostring(raw.name or sformat("off_0x%X", off))
+                if fieldKeyBytes[name] == nil then
+                    local extra = 0
+                    local pos = sfind(name, '[%z\1-\31\\"]')
+                    while pos do
+                        local b = sbyte(name, pos)
+                        if b == 92 or b == 34 or b == 8 or b == 12 or b == 10 or b == 13 or b == 9 then extra = extra + 1 else extra = extra + 5 end
+                        pos = sfind(name, '[%z\1-\31\\"]', pos + 1)
+                    end
+                    fieldKeyBytes[name] = #name + 3 + extra
+                end
                 if ftype == "string" or ftype == "wstring" then
                     extractors[#extractors + 1] = { name = name, offset = off, type = ftype, isString = true, wide = (ftype == "wstring"), max_length = clampInt(raw.max_length, 128, 1, 4096) }
                 else
@@ -2759,7 +2769,7 @@ do
             scalarFilters = scalarFilters, stringFilters = stringFilters,
             filterMinOff = filterMinOff, filterMaxEnd = filterMaxEnd,
             filterBulkSpan = (filterMinOff ~= nil and (filterMaxEnd - filterMinOff) <= 4096) and (filterMaxEnd - filterMinOff) or nil,
-            extractors = extractors, extractMinOff = extractMinOff, extractMaxEnd = extractMaxEnd,
+            extractors = extractors, fieldKeyBytes = fieldKeyBytes, extractMinOff = extractMinOff, extractMaxEnd = extractMaxEnd,
             extractBulkSpan = (extractMinOff ~= nil and (extractMaxEnd - extractMinOff) <= 4096) and (extractMaxEnd - extractMinOff) or nil,
             hasConstraint = (vtableSet ~= nil) or (rttiContains ~= nil) or (rttiExact ~= nil) or (#scalarFilters > 0) or (#stringFilters > 0),
             fastKind = fastKind, fastOff = fastOff, fastEndNeed = fastEndNeed, fastByte = fastByte, fastByteMap = fastByteMap, singleVt = singleVt, singleVtBytes = singleVtBytes,
@@ -2773,10 +2783,66 @@ do
         return cap
     end
 
-    local function encodeMatchWithSize(match)
-        local ok, encoded = pcall(json.encode, match)
-        if ok and type(encoded) == "string" then return #encoded + 2, encoded end
-        return 256, nil
+    local function jsonStrBytes(s)
+        local pos = sfind(s, '[%z\1-\31\\"]')
+        if not pos then return #s + 2 end
+        local extra = 0
+        while pos do
+            local b = sbyte(s, pos)
+            if b == 92 or b == 34 or b == 8 or b == 12 or b == 10 or b == 13 or b == 9 then extra = extra + 1 else extra = extra + 5 end
+            pos = sfind(s, '[%z\1-\31\\"]', pos + 1)
+        end
+        return #s + 2 + extra
+    end
+
+    local function jsonIntBytes(n)
+        local extra = 0
+        if n < 0 then
+            if n == math.mininteger then return 20 end
+            extra, n = 1, -n
+        end
+        if n < 10 then return extra + 1 end
+        if n < 100 then return extra + 2 end
+        if n < 1000 then return extra + 3 end
+        if n < 10000 then return extra + 4 end
+        if n < 100000 then return extra + 5 end
+        if n < 1000000 then return extra + 6 end
+        local digits = 7
+        n = n // 10000000
+        while n > 0 do digits = digits + 1; n = n // 10 end
+        return extra + digits
+    end
+
+    local function jsonNumBytes(v)
+        if math.type(v) == "integer" then return jsonIntBytes(v) end
+        if v ~= v or v <= -HUGE or v >= HUGE then return 4 end
+        if v == mfloor(v) and mabs(v) < 1e15 then return jsonIntBytes(mfloor(v)) end
+        return 24
+    end
+
+    local function estimateMatchBytes(match, spec)
+        local total = 14 + jsonStrBytes(match.address)
+        if match.vtable ~= nil then total = total + 10 + jsonStrBytes(match.vtable) end
+        if match.rtti ~= nil then total = total + 8 + jsonStrBytes(match.rtti) end
+        if match.index ~= nil then total = total + 9 + jsonIntBytes(match.index) end
+        if match.foundlist_index ~= nil then total = total + 19 + jsonIntBytes(match.foundlist_index) end
+        local fields = match.fields
+        if fields ~= nil then
+            total = total + 12
+            local keyMap = spec and spec.fieldKeyBytes or nil
+            local first = true
+            for k, v in pairs(fields) do
+                if first then first = false else total = total + 1 end
+                local kb = keyMap and keyMap[k] or nil
+                total = total + (kb or (jsonStrBytes(k) + 1))
+                local tv = type(v)
+                if tv == "string" then total = total + jsonStrBytes(v)
+                elseif tv == "number" then total = total + jsonNumBytes(v)
+                elseif tv == "boolean" then total = total + (v and 4 or 5)
+                else total = total + 4 end
+            end
+        end
+        return total
     end
 
     local function buildOversizedMatchError(mode, mBytes, maxRespBytes, match, nextCursor, scannedEntries, validPointers, started)
@@ -2914,13 +2980,13 @@ do
         return match
     end
 
-    local function acceptScanMatch(ms, match, curCursor, mode, maxRespBytes, limit, started)
-        local mBytes, encoded = encodeMatchWithSize(match)
+    local function acceptScanMatch(ms, match, curCursor, mode, maxRespBytes, limit, started, spec)
+        local mBytes = estimateMatchBytes(match, spec)
         if (ms.approxBytes + mBytes) > maxRespBytes then
             if #ms.matches == 0 then ms.oversizedErr = buildOversizedMatchError(mode, mBytes, maxRespBytes, match, curCursor, ms.scannedEntries, ms.validPointers, started); return "oversized" end
             ms.truncated, ms.responseSizeCapped = true, true; return "capped"
         end
-        ms.matches[#ms.matches + 1] = encoded and json.raw(match, encoded) or match; ms.approxBytes = ms.approxBytes + mBytes
+        ms.matches[#ms.matches + 1] = match; ms.approxBytes = ms.approxBytes + mBytes
         return (#ms.matches >= limit) and "limit" or "ok"
     end
 
@@ -2964,7 +3030,7 @@ do
 
         local function handleTableMatch(match, itemIdx, blkDone, addValidOnStop)
             match.index = itemIdx
-            local st = acceptScanMatch(ms, match, itemIdx, mode, maxRespBytes, limit, started)
+            local st = acceptScanMatch(ms, match, itemIdx, mode, maxRespBytes, limit, started, spec)
             if st == "oversized" then return "oversized" end
             if st == "capped" then ms.scannedEntries = ms.scannedEntries + blkDone; if addValidOnStop then ms.validPointers = ms.validPointers + blkDone end; idx = itemIdx; return "stop" end
             if not addValidOnStop then ms.validPointers = ms.validPointers + 1 end
@@ -3089,7 +3155,7 @@ do
                     if probed then
                         if match then
                             match.index = sliceStartIdx
-                            local st = acceptScanMatch(ms, match, sliceStartIdx, mode, maxRespBytes, limit, started)
+                            local st = acceptScanMatch(ms, match, sliceStartIdx, mode, maxRespBytes, limit, started, spec)
                             if st == "oversized" then return ms.oversizedErr elseif st == "capped" then idx = sliceStartIdx; break end
                         end
                         ms.scannedEntries = ms.scannedEntries + 1; if addrValid then ms.validPointers = ms.validPointers + 1 end
@@ -3153,7 +3219,7 @@ do
                 local match = evaluateObjectCandidate(objAddr, is64, pid, spec, stats, modRanges)
                 if match then
                     if isFoundlist then match.foundlist_index = idx else match.index = idx end
-                    local st = acceptScanMatch(ms, match, idx, mode, maxRespBytes, limit, started)
+                    local st = acceptScanMatch(ms, match, idx, mode, maxRespBytes, limit, started, spec)
                     if st == "oversized" then return ms.oversizedErr elseif st == "capped" then break end
                     ms.scannedEntries = ms.scannedEntries + 1; ms.validPointers = ms.validPointers + 1
                     if st == "limit" then idx = idx + 1; ms.truncated = idx < totalCount; break end
@@ -3222,7 +3288,7 @@ do
                 end
                 local match = evaluateObjectCandidate(candAddr, is64, pid, spec, stats, modRanges, buf, chunkAddr, bufLen, preVt, vtInModRange)
                 if not match then ms.validPointers = ms.validPointers + 1; return 0 end
-                local st = acceptScanMatch(ms, match, toHex(candAddr), "memory", maxRespBytes, limit, ctx.started)
+                local st = acceptScanMatch(ms, match, toHex(candAddr), "memory", maxRespBytes, limit, ctx.started, spec)
                 if st == "oversized" then return 2 end
                 if st == "capped" then ms.scannedEntries = ms.scannedEntries + ((rel - blockRel) // alignment); resume = candAddr; return 1 end
                 ms.validPointers = ms.validPointers + 1
@@ -3765,25 +3831,45 @@ do
     function commandHandlers.stop_dbvm_watch(params)
         local _, watchKey, watchInfo, err = resolveActiveWatch(params, "No active watch found for this address")
         if err then return err end
-        local allEntries = {}
-        if watchInfo.buffered_logs then for i = 1, #watchInfo.buffered_logs do allEntries[#allEntries + 1] = watchInfo.buffered_logs[i] end end
+        local maxResults = clampInt(params.max_results, 1000, 1, 10000)
+        local offset = clampInt(params.offset, 0, 0, nil)
+        local buffered = watchInfo.buffered_logs or {}
         local okLog, logs = pcall(dbvm_watch_retrievelog, watchInfo.id)
-        if okLog and logs then for i = 1, #logs do allEntries[#allEntries + 1] = logs[i] end end
+        local finalLogs = (okLog and type(logs) == "table") and logs or {}
+        pcall(dbvm_watch_disable, watchInfo.id)
+        serverState.active_watches[watchKey] = nil
+        watchInfo.buffered_logs = nil
+
+        local bufCount, finalCount = #buffered, #finalLogs
+        local totalHits = bufCount + finalCount
+        local startIdx = offset + 1
+        local endIdx = mmin(totalHits, offset + maxResults)
         local results, disasmCache = {}, {}
-        for i = 1, #allEntries do
-            local entry, instr = allEntries[i], "???"
+        local lastYield, outN = getTickCount(), 0
+        for i = startIdx, endIdx do
+            if outN > 0 and (outN & 63) == 0 then
+                local now = getTickCount()
+                if tickDiffMs(now, lastYield) >= 50 then
+                    lastYield = now
+                    if processMessages then pcall(processMessages) end
+                end
+            end
+            local entry = (i <= bufCount) and buffered[i] or finalLogs[i - bufCount]
+            local instr = "???"
             if entry.RIP then
                 local cached = disasmCache[entry.RIP]
                 if cached == nil then local okD, d = pcall(disassemble, entry.RIP); cached = (okD and d) or "???"; disasmCache[entry.RIP] = cached end
                 instr = cached
             end
-            results[i] = { hit_number = i, instruction_address = entry.RIP and toHex(entry.RIP) or nil, instruction = instr, registers = formatDbvmRegs(entry, false) }
+            outN = outN + 1
+            results[outN] = { hit_number = i, instruction_address = entry.RIP and toHex(entry.RIP) or nil, instruction = instr, registers = formatDbvmRegs(entry, false) }
         end
-        pcall(dbvm_watch_disable, watchInfo.id); serverState.active_watches[watchKey] = nil
+        local truncated = endIdx < totalHits
         return {
             success = true, virtual_address = watchKey, physical_address = toHex(watchInfo.physical), mode = watchInfo.mode,
-            hit_count = #results, duration_seconds = os.time() - (watchInfo.start_time or os.time()), hits = results,
-            note = #results > 0 and "Found instructions that accessed the memory" or "No accesses detected during monitoring",
+            hit_count = outN, total_hits = totalHits, offset = offset, max_results = maxResults, truncated = truncated,
+            duration_seconds = os.time() - (watchInfo.start_time or os.time()), hits = json.array(results),
+            note = totalHits > 0 and "Found instructions that accessed the memory" or "No accesses detected during monitoring",
         }
     end
 end
@@ -3802,6 +3888,21 @@ commandHandlers.get_status = commandHandlers.status
 -- MAIN COMMAND PROCESSOR
 -- ============================================================================
 local function encodeResponse(payload, id)
+    if type(payload) == "table" and payload.error == nil and payload.result ~= nil and id ~= nil then
+        local okId, encodedId
+        if math.type(id) == "integer" then
+            okId, encodedId = true, tostring(id)
+        else
+            okId, encodedId = pcall(json.encode, id)
+        end
+        local okRes, encodedRes = pcall(json.encode, payload.result)
+        if okId and okRes and encodedId and encodedRes then
+            return '{"jsonrpc":"2.0","id":' .. encodedId .. ',"result":' .. encodedRes .. '}'
+        end
+        local errDetail = not okId and encodedId or encodedRes
+        local ok2, encoded2 = pcall(json.encode, { jsonrpc = "2.0", error = { code = -32603, message = "Response serialization failed: " .. tostring(errDetail) }, id = id })
+        return (ok2 and encoded2) or '{"jsonrpc":"2.0","error":{"code":-32603,"message":"Response serialization failed"},"id":null}'
+    end
     local ok, encoded = pcall(json.encode, payload); if ok and encoded then return encoded end
     local ok2, encoded2 = pcall(json.encode, { jsonrpc = "2.0", error = { code = -32603, message = "Response serialization failed: " .. tostring(encoded) }, id = id })
     return (ok2 and encoded2) or '{"jsonrpc":"2.0","error":{"code":-32603,"message":"Response serialization failed"},"id":null}'
