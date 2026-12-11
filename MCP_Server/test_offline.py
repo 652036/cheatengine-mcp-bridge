@@ -3091,6 +3091,180 @@ def test_large_object_scan_and_async_memscan():
           r_st2.get("rtti_cache_entries") == 0, (r_st1, r_cln, r_st2))
 
 
+def test_local_buffer_decoding_dedup():
+    section("[perf] local buffer decoding reuse, field deduplication & dissect_structure")
+    execute, rt = build_runtime()
+    req_id = [0]
+
+    def call(method, params=None):
+        req_id[0] += 1
+        req = {"jsonrpc": "2.0", "method": method, "params": params or {}, "id": req_id[0]}
+        return json.loads(execute(json.dumps(req)))["result"]
+
+    # 1. Shared vtable + scalar filter/extractor + shared string filter/extractor deduplication
+    rt.execute('''
+        local mem = {}
+        local function putU32(a, v)
+            for i = 0, 3 do mem[a + i] = (v >> (i * 8)) & 0xFF end
+        end
+        local function putU64(a, v)
+            for i = 0, 7 do mem[a + i] = (v >> (i * 8)) & 0xFF end
+        end
+        local function putF32(a, v)
+            local s = string.pack("<f", v)
+            for i = 1, 4 do mem[a + i - 1] = string.byte(s, i) end
+        end
+        local function putStr(a, s)
+            for i = 1, #s do mem[a + i - 1] = string.byte(s, i) end
+            mem[a + #s] = 0
+        end
+
+        local OBJ = 0x400000
+        local VT = 0x140020000
+        local OWNER = 0x500000
+        putU64(OBJ + 0x00, VT)
+        putF32(OBJ + 0x0C, 99.5)
+        putU64(OBJ + 0x10, OWNER)
+        putStr(OBJ + 0x20, "HeroUnit")
+
+        _G.__dedup_read_bytes = 0
+        _G.__dedup_read_float = 0
+        _G.__dedup_read_string = 0
+        _G.targetIs64Bit = function() return true end
+        _G.getOpenedProcessID = function() return 4242 end
+        _G.getTickCount = function() return 0 end
+        _G.readBytes = function(addr, size, asTable)
+            _G.__dedup_read_bytes = _G.__dedup_read_bytes + 1
+            local out = {}
+            for i = 0, size - 1 do out[i + 1] = mem[addr + i] or 0 end
+            return out
+        end
+        _G.readFloat = function(addr)
+            _G.__dedup_read_float = _G.__dedup_read_float + 1
+            return 99.5
+        end
+        _G.readString = function(addr, maxLen, wide)
+            _G.__dedup_read_string = _G.__dedup_read_string + 1
+            if wide then return "WIDE_" .. tostring(maxLen) end
+            local chars = {}
+            for i = 0, (maxLen or 64) - 1 do
+                local b = mem[addr + i] or 0
+                if b == 0 then break end
+                chars[#chars + 1] = string.char(b)
+            end
+            return table.concat(chars)
+        end
+    ''')
+    r_dedup = call("scan_objects", {
+        "mode": "addresses",
+        "addresses": ["0x400000"],
+        "vtable_values": ["0x140020000"],
+        "filters": [
+            {"offset": 0x0C, "type": "float", "op": "between", "value": 50.0, "value2": 150.0},
+            {"offset": 0x10, "type": "pointer", "op": "valid_ptr"},
+            {"offset": 0x20, "type": "string", "op": "contains", "value": "hero", "max_length": 64},
+        ],
+        "extract": [
+            {"name": "vt", "offset": 0x00, "type": "pointer"},
+            {"name": "hp", "offset": 0x0C, "type": "float"},
+            {"name": "owner", "offset": 0x10, "type": "pointer"},
+            {"name": "name_same", "offset": 0x20, "type": "string", "max_length": 64},
+            {"name": "name_short", "offset": 0x20, "type": "string", "max_length": 4},
+            {"name": "name_wide", "offset": 0x20, "type": "wstring", "max_length": 64},
+        ],
+    })
+    m0 = (r_dedup.get("matches") or [{}])[0]
+    f0 = m0.get("fields") or {}
+    check("scan_objects deduplicates shared vtable/scalar/string fields without extra reads",
+          r_dedup.get("success") is True and r_dedup.get("count") == 1 and
+          f0.get("vt") == "0x140020000" and abs((f0.get("hp") or 0) - 99.5) < 1e-4 and
+          f0.get("owner") == "0x00500000" and f0.get("name_same") == "HeroUnit" and
+          f0.get("name_short") == "Hero" and f0.get("name_wide") == "WIDE_64" and
+          rt.globals()["__dedup_read_bytes"] == 1 and
+          rt.globals()["__dedup_read_float"] == 0 and
+          rt.globals()["__dedup_read_string"] == 3,
+          (r_dedup, rt.globals()["__dedup_read_bytes"], rt.globals()["__dedup_read_float"], rt.globals()["__dedup_read_string"]))
+
+    # 2. inlineBuf reuse when filterBulkSpan and extractBulkSpan are nil (>4096 byte span)
+    rt.execute('''
+        local mem = {}
+        local function putU32(a, v)
+            for i = 0, 3 do mem[a + i] = (v >> (i * 8)) & 0xFF end
+        end
+        local BASE = 0x600000
+        putU32(BASE + 0x08, 1234)
+        putU32(BASE + 0x10, 5678)
+        putU32(BASE + 0x2000, 9999)
+        putU32(BASE + 0x2008, 4321)
+
+        _G.__span_reads = {}
+        _G.readBytes = function(addr, size, asTable)
+            _G.__span_reads[#_G.__span_reads + 1] = string.format("0x%X:%d", addr, size)
+            local out = {}
+            for i = 0, size - 1 do out[i + 1] = mem[addr + i] or 0 end
+            return out
+        end
+    ''')
+    r_inline = call("scan_objects", {
+        "mode": "table",
+        "table_address": "0x600000",
+        "count": 1,
+        "stride": 64,
+        "deref": False,
+        "filters": [
+            {"offset": 0x08, "type": "dword", "op": "eq", "value": 1234},
+            {"offset": 0x2000, "type": "dword", "op": "eq", "value": 9999},
+        ],
+        "extract": [
+            {"name": "near_val", "offset": 0x10, "type": "dword"},
+            {"name": "far_val", "offset": 0x2008, "type": "dword"},
+        ],
+    })
+    reads = list(rt.globals()["__span_reads"].values())
+    f_inl = ((r_inline.get("matches") or [{}])[0]).get("fields") or {}
+    check("evaluateObjectCandidate reuses inlineBuf when filterBulkSpan/extractBulkSpan exceed 4096",
+          r_inline.get("success") is True and r_inline.get("count") == 1 and
+          f_inl.get("near_val") == 5678 and f_inl.get("far_val") == 4321 and
+          reads == ["0x600000:64", "0x602000:4", "0x602008:4"],
+          (r_inline, reads))
+
+    # 3. dissect_structure hoisted helper preserves __index and getValue error isolation
+    rt.execute('''
+        local destroyed = false
+        _G.__ds_destroyed = false
+        _G.createStructure = function(name)
+            local badIdxElem = setmetatable({ Offset = 8, Name = "bad_idx", Vartype = 2, Bytesize = 4 }, {
+                __index = function(t, k)
+                    if k == "getValue" then error("index failure") end
+                    return rawget(t, k)
+                end
+            })
+            local elems = {
+                [0] = { Offset = 0, Name = "ok_val", Vartype = 2, Bytesize = 4, getValue = function(a) return "42" end },
+                [1] = { Offset = 4, Name = "throw_val", Vartype = 2, Bytesize = 4, getValue = function(a) error("read fail") end },
+                [2] = badIdxElem,
+                [3] = { Offset = 12, Name = "ctrl_str", Vartype = 6, Bytesize = 4, getValue = function(a) return "ok\1" end },
+            }
+            return {
+                Count = 4,
+                Element = elems,
+                autoGuess = function(a, off, sz) end,
+                destroy = function() _G.__ds_destroyed = true end,
+            }
+        end
+    ''')
+    r_ds = call("dissect_structure", {"address": "0x401000", "size": 16})
+    els = r_ds.get("elements") or []
+    check("dissect_structure isolates both getValue call and __index errors and sanitizes strings",
+          r_ds.get("success") is True and r_ds.get("element_count") == 4 and
+          rt.globals()["__ds_destroyed"] is True and
+          els[0].get("current_value") == "42" and
+          els[1].get("current_value") is None and
+          els[2].get("current_value") is None and
+          els[3].get("current_value") == "ok\\x01",
+          r_ds)
+
+
 def main():
     print("=" * 70)
     print("CE MCP Bridge - offline regression tests (no Cheat Engine required)")
@@ -3103,6 +3277,7 @@ def main():
     test_optimizations_and_edge_fixes()
     test_bridge_hardening_regressions()
     test_large_object_scan_and_async_memscan()
+    test_local_buffer_decoding_dedup()
 
     print("\n" + "=" * 70)
     print("%d checks, %d failed" % (CHECKS, len(FAILURES)))

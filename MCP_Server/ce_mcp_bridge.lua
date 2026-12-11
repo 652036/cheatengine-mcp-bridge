@@ -2707,6 +2707,24 @@ do
         end
 
         local extractors, extractMinOff, extractMaxEnd = {}, nil, nil
+        local scalarKeyCounts, scalarKeyFromFilter, stringKeyCounts = {}, {}, {}
+        for i = 1, #scalarFilters do
+            local f = scalarFilters[i]
+            if needsVtable and f.typeId == 8 and f.offset == vtableOffset then
+                f.fromVtable = true
+            else
+                local key = f.offset .. ":" .. f.typeId
+                f._skey = key
+                scalarKeyCounts[key] = (scalarKeyCounts[key] or 0) + 1
+                scalarKeyFromFilter[key] = true
+            end
+        end
+        for i = 1, #stringFilters do
+            local sf = stringFilters[i]
+            local key = sf.offset .. ":" .. sf.max_length .. ":" .. (sf.wide and "1" or "0")
+            sf._strKey = key
+            stringKeyCounts[key] = (stringKeyCounts[key] or 0) + 1
+        end
         if params.extract ~= nil then
             local count, listErr = boundedArrayLength(params.extract, "extract", 32)
             if not count then return nil, listErr end
@@ -2715,14 +2733,68 @@ do
                 local off = parseIntegerValue(raw.offset); if off == nil then return nil, "extract[" .. idx .. "] requires integer offset" end
                 local ftype, name = tostring(raw.type or "dword"):lower(), tostring(raw.name or sformat("off_0x%X", off))
                 if ftype == "string" or ftype == "wstring" then
-                    extractors[#extractors + 1] = { name = name, offset = off, type = ftype, isString = true, wide = (ftype == "wstring"), max_length = clampInt(raw.max_length, 128, 1, 4096) }
+                    local wide, maxLen = (ftype == "wstring"), clampInt(raw.max_length, 128, 1, 4096)
+                    local key = off .. ":" .. maxLen .. ":" .. (wide and "1" or "0")
+                    stringKeyCounts[key] = (stringKeyCounts[key] or 0) + 1
+                    extractors[#extractors + 1] = { name = name, offset = off, type = ftype, isString = true, wide = wide, max_length = maxLen, _strKey = key }
                 else
                     local tid = TYPE_ID[ftype]; if not tid then return nil, "extract[" .. idx .. "] unsupported type: " .. ftype end
                     local sz = (tid == 8) and ptrSize or TYPE_SZ[tid]
-                    extractors[#extractors + 1] = { name = name, offset = off, type = ftype, typeId = tid, isPointer = (tid == 8), size = sz }
-                    if extractMinOff == nil or off < extractMinOff then extractMinOff = off end
-                    local e = off + sz; if extractMaxEnd == nil or e > extractMaxEnd then extractMaxEnd = e end
+                    local fromVtable = (needsVtable and tid == 8 and off == vtableOffset)
+                    local key = fromVtable and nil or (off .. ":" .. tid)
+                    if key then scalarKeyCounts[key] = (scalarKeyCounts[key] or 0) + 1 end
+                    extractors[#extractors + 1] = { name = name, offset = off, type = ftype, typeId = tid, isPointer = (tid == 8), size = sz, fromVtable = fromVtable, _skey = key }
+                    if (not fromVtable) and (not scalarKeyFromFilter[key]) then
+                        if extractMinOff == nil or off < extractMinOff then extractMinOff = off end
+                        local e = off + sz; if extractMaxEnd == nil or e > extractMaxEnd then extractMaxEnd = e end
+                    end
                 end
+            end
+        end
+
+        local scalarSlotMap, sharedScalarCount, needsFilterScalarRead = {}, 0, false
+        for i = 1, #scalarFilters do
+            local f = scalarFilters[i]
+            if not f.fromVtable then
+                needsFilterScalarRead = true
+                local key = f._skey
+                if scalarKeyCounts[key] >= 2 then
+                    local slot = scalarSlotMap[key]
+                    if not slot then sharedScalarCount = sharedScalarCount + 1; slot = sharedScalarCount; scalarSlotMap[key] = slot end
+                    f.scalarSlot = slot
+                end
+            end
+            f._skey = nil
+        end
+        local stringSlotMap, sharedStringCount = {}, 0
+        for i = 1, #stringFilters do
+            local sf = stringFilters[i]
+            local key = sf._strKey
+            if stringKeyCounts[key] >= 2 then
+                local slot = stringSlotMap[key]
+                if not slot then sharedStringCount = sharedStringCount + 1; slot = sharedStringCount; stringSlotMap[key] = slot end
+                sf.strSlot = slot
+            end
+            sf._strKey = nil
+        end
+        for i = 1, #extractors do
+            local ex = extractors[i]
+            if ex.isString then
+                local key = ex._strKey
+                if stringKeyCounts[key] >= 2 then
+                    local slot = stringSlotMap[key]
+                    if not slot then sharedStringCount = sharedStringCount + 1; slot = sharedStringCount; stringSlotMap[key] = slot end
+                    ex.strSlot = slot
+                end
+                ex._strKey = nil
+            else
+                local key = ex._skey
+                if key and scalarKeyCounts[key] >= 2 then
+                    local slot = scalarSlotMap[key]
+                    if not slot then sharedScalarCount = sharedScalarCount + 1; slot = sharedScalarCount; scalarSlotMap[key] = slot end
+                    ex.scalarSlot = slot
+                end
+                ex._skey = nil
             end
         end
 
@@ -2757,6 +2829,8 @@ do
             rttiContains = rttiContains, rttiExact = rttiExact, rttiPass = (rttiContains ~= nil) and {} or nil,
             includeRtti = includeRtti, needsRttiPredicate = (rttiContains ~= nil) or (rttiExact ~= nil), needsVtable = needsVtable,
             scalarFilters = scalarFilters, stringFilters = stringFilters,
+            needsFilterScalarRead = needsFilterScalarRead,
+            sharedScalarCount = sharedScalarCount, sharedStringCount = sharedStringCount,
             filterMinOff = filterMinOff, filterMaxEnd = filterMaxEnd,
             filterBulkSpan = (filterMinOff ~= nil and (filterMaxEnd - filterMinOff) <= 4096) and (filterMaxEnd - filterMinOff) or nil,
             extractors = extractors, extractMinOff = extractMinOff, extractMaxEnd = extractMaxEnd,
@@ -2824,11 +2898,12 @@ do
     end
 
     local function evaluateObjectCandidate(objAddr, is64, pid, spec, stats, modRanges, inlineBuf, inlineBase, inlineLen, preVt, vtInModRange)
+        local inlineEnd = (inlineBuf and inlineBase) and (inlineBase + inlineLen) or 0
         local filterBuf, filterBufBase, filterBufEnd = nil, 0, 0
-        if spec.filterBulkSpan and (preVt == nil or #spec.scalarFilters > 0) then
+        if spec.filterBulkSpan and (preVt == nil or spec.needsFilterScalarRead) then
             local needStart, needEnd = objAddr + spec.filterMinOff, objAddr + spec.filterMaxEnd
-            if inlineBuf and inlineBase and needStart >= inlineBase and needEnd <= (inlineBase + inlineLen) then
-                filterBuf, filterBufBase, filterBufEnd = inlineBuf, inlineBase, inlineBase + inlineLen
+            if inlineBuf and inlineBase and needStart >= inlineBase and needEnd <= inlineEnd then
+                filterBuf, filterBufBase, filterBufEnd = inlineBuf, inlineBase, inlineEnd
             else
                 local ok, bytes = pcall(readBytes, needStart, spec.filterBulkSpan, true)
                 if not ok or type(bytes) ~= "table" or #bytes < spec.filterBulkSpan then return nil end
@@ -2839,24 +2914,45 @@ do
         local vtableAddr = preVt
         if spec.needsVtable and vtableAddr == nil then
             local tAddr = objAddr + spec.vtableOffset
+            local srcBuf, srcBase = nil, 0
             if filterBuf and tAddr >= filterBufBase and (tAddr + spec.ptrSize) <= filterBufEnd then
-                local p = (tAddr - filterBufBase) + 1
-                if spec.fastKind == 1 and filterBuf[(objAddr + spec.fastOff - filterBufBase) + 1] ~= spec.fastByte then return nil end
+                srcBuf, srcBase = filterBuf, filterBufBase
+            elseif inlineBuf and inlineBase and tAddr >= inlineBase and (tAddr + spec.ptrSize) <= inlineEnd then
+                srcBuf, srcBase = inlineBuf, inlineBase
+            end
+            if srcBuf then
+                local p = (tAddr - srcBase) + 1
+                if spec.fastKind == 1 and srcBuf[(objAddr + spec.fastOff - srcBase) + 1] ~= spec.fastByte then return nil end
                 if is64 then
-                    local b1, b8 = filterBuf[p], filterBuf[p + 7]; if not b1 or not b8 then return nil end
-                    vtableAddr = b1 | (filterBuf[p+1] << 8) | (filterBuf[p+2] << 16) | (filterBuf[p+3] << 24) | (filterBuf[p+4] << 32) | (filterBuf[p+5] << 40) | (filterBuf[p+6] << 48) | (b8 << 56)
-                else vtableAddr = decodePointerFromBuf(filterBuf, p, false) end
+                    local b1, b8 = srcBuf[p], srcBuf[p + 7]; if not b1 or not b8 then return nil end
+                    vtableAddr = b1 | (srcBuf[p+1] << 8) | (srcBuf[p+2] << 16) | (srcBuf[p+3] << 24) | (srcBuf[p+4] << 32) | (srcBuf[p+5] << 40) | (srcBuf[p+6] << 48) | (b8 << 56)
+                else vtableAddr = decodePointerFromBuf(srcBuf, p, false) end
             else vtableAddr = readScalarDirect(tAddr, 8, spec.ptrSize, is64) end
             if not vtableAddr then return nil end
             if spec.vtableSet and not spec.vtableSet[vtableAddr] then return nil end
         end
 
+        local scalarCache = (spec.sharedScalarCount > 0) and {} or nil
         local scalarFilters = spec.scalarFilters
         for i = 1, #scalarFilters do
-            local f = scalarFilters[i]; local tAddr = objAddr + f.offset
-            local actual = (filterBuf and tAddr >= filterBufBase and (tAddr + f.size) <= filterBufEnd)
-                and decodeScalarById(filterBuf, (tAddr - filterBufBase) + 1, f.typeId, is64)
-                or readScalarDirect(tAddr, f.typeId, f.size, is64)
+            local f = scalarFilters[i]
+            local actual
+            if f.fromVtable then
+                actual = vtableAddr
+            elseif f.scalarSlot and scalarCache[f.scalarSlot] ~= nil then
+                local cached = scalarCache[f.scalarSlot]
+                actual = (cached ~= false) and cached or nil
+            else
+                local tAddr = objAddr + f.offset
+                if filterBuf and tAddr >= filterBufBase and (tAddr + f.size) <= filterBufEnd then
+                    actual = decodeScalarById(filterBuf, (tAddr - filterBufBase) + 1, f.typeId, is64)
+                elseif inlineBuf and inlineBase and tAddr >= inlineBase and (tAddr + f.size) <= inlineEnd then
+                    actual = decodeScalarById(inlineBuf, (tAddr - inlineBase) + 1, f.typeId, is64)
+                else
+                    actual = readScalarDirect(tAddr, f.typeId, f.size, is64)
+                end
+                if f.scalarSlot then scalarCache[f.scalarSlot] = (actual ~= nil) and actual or false end
+            end
             if not compareScalarFilter(actual, f, is64) then return nil end
         end
 
@@ -2872,11 +2968,19 @@ do
             end
         end
 
+        local strCache = (spec.sharedStringCount > 0) and {} or nil
         local stringFilters = spec.stringFilters
         for i = 1, #stringFilters do
             local sf = stringFilters[i]
-            local okS, rawStr = pcall(readString, objAddr + sf.offset, sf.max_length, sf.wide)
-            if not okS or type(rawStr) ~= "string" then return nil end
+            local rawStr
+            if sf.strSlot and strCache[sf.strSlot] ~= nil then
+                rawStr = strCache[sf.strSlot]
+            else
+                local okS, s = pcall(readString, objAddr + sf.offset, sf.max_length, sf.wide)
+                if not okS or type(s) ~= "string" then return nil end
+                rawStr = s
+                if sf.strSlot then strCache[sf.strSlot] = rawStr end
+            end
             local cmp, op = sf.case_sensitive and rawStr or rawStr:lower(), sf.op
             if (op == "eq" and cmp ~= sf.value) or (op == "ne" and cmp == sf.value)
                or (op == "contains" and not sfind(cmp, sf.value, 1, true)) or (op == "prefix" and ssub(cmp, 1, #sf.value) ~= sf.value) then return nil end
@@ -2892,20 +2996,43 @@ do
             if spec.extractBulkSpan then
                 local needStart, needEnd = objAddr + spec.extractMinOff, objAddr + spec.extractMaxEnd
                 if filterBuf and needStart >= filterBufBase and needEnd <= filterBufEnd then extBuf, extBase, extEnd = filterBuf, filterBufBase, filterBufEnd
-                elseif inlineBuf and inlineBase and needStart >= inlineBase and needEnd <= (inlineBase + inlineLen) then extBuf, extBase, extEnd = inlineBuf, inlineBase, inlineBase + inlineLen
+                elseif inlineBuf and inlineBase and needStart >= inlineBase and needEnd <= inlineEnd then extBuf, extBase, extEnd = inlineBuf, inlineBase, inlineEnd
                 else local ok, bytes = pcall(readBytes, needStart, spec.extractBulkSpan, true); if ok and type(bytes) == "table" then extBuf, extBase, extEnd = bytes, needStart, needStart + #bytes end end
             end
             local fields = {}
             for i = 1, #extractors do
                 local ex = extractors[i]
                 if ex.isString then
-                    local okS, rawStr = pcall(readString, objAddr + ex.offset, ex.max_length, ex.wide)
-                    if okS and type(rawStr) == "string" then fields[ex.name] = sanitizeForJson(rawStr) end
+                    local rawStr
+                    if ex.strSlot and strCache[ex.strSlot] ~= nil then
+                        local cached = strCache[ex.strSlot]
+                        rawStr = (cached ~= false) and cached or nil
+                    else
+                        local okS, s = pcall(readString, objAddr + ex.offset, ex.max_length, ex.wide)
+                        rawStr = (okS and type(s) == "string") and s or nil
+                        if ex.strSlot then strCache[ex.strSlot] = (rawStr ~= nil) and rawStr or false end
+                    end
+                    if rawStr ~= nil then fields[ex.name] = sanitizeForJson(rawStr) end
                 else
-                    local tAddr = objAddr + ex.offset
-                    local val = (extBuf and tAddr >= extBase and (tAddr + ex.size) <= extEnd)
-                        and decodeScalarById(extBuf, (tAddr - extBase) + 1, ex.typeId, is64)
-                        or readScalarDirect(tAddr, ex.typeId, ex.size, is64)
+                    local val
+                    if ex.fromVtable then
+                        val = vtableAddr
+                    elseif ex.scalarSlot and scalarCache[ex.scalarSlot] ~= nil then
+                        local cached = scalarCache[ex.scalarSlot]
+                        val = (cached ~= false) and cached or nil
+                    else
+                        local tAddr = objAddr + ex.offset
+                        if extBuf and tAddr >= extBase and (tAddr + ex.size) <= extEnd then
+                            val = decodeScalarById(extBuf, (tAddr - extBase) + 1, ex.typeId, is64)
+                        elseif filterBuf and tAddr >= filterBufBase and (tAddr + ex.size) <= filterBufEnd then
+                            val = decodeScalarById(filterBuf, (tAddr - filterBufBase) + 1, ex.typeId, is64)
+                        elseif inlineBuf and inlineBase and tAddr >= inlineBase and (tAddr + ex.size) <= inlineEnd then
+                            val = decodeScalarById(inlineBuf, (tAddr - inlineBase) + 1, ex.typeId, is64)
+                        else
+                            val = readScalarDirect(tAddr, ex.typeId, ex.size, is64)
+                        end
+                        if ex.scalarSlot then scalarCache[ex.scalarSlot] = (val ~= nil) and val or false end
+                    end
                     if val ~= nil then fields[ex.name] = ex.isPointer and toHex(val) or val end
                 end
             end
@@ -3587,25 +3714,31 @@ function commandHandlers.cleanup(params)
     }
 end
 
-function commandHandlers.dissect_structure(params)
-    local addr = resolveAddr(params.address); if not addr then return errResp("Invalid address") end
-    local size = clampInt(params.size, 256, 1, 65536)
-    local ok, struct = pcall(createStructure, "MCP_TempStruct"); if not ok or not struct then return errResp("Failed to create structure") end
-    local elements = {}
-    local okBody, bodyErr = pcall(function()
-        struct.autoGuess(addr, 0, size)
-        for i = 0, (struct.Count or 0) - 1 do
-            local elem = struct.Element[i]
-            if elem then
-                local okV, val = pcall(function() return elem.getValue(addr) end); if not okV then val = nil end
-                local off = elem.Offset or 0
-                elements[#elements + 1] = { offset = off, hex_offset = sformat("+0x%X", off), name = elem.Name or "", vartype = elem.Vartype, vartype_name = vartypeName(elem.Vartype), bytesize = elem.Bytesize, current_value = type(val) == "string" and sanitizeForJson(val) or val }
+do
+    local function readStructElementValue(elem, addr)
+        return elem.getValue(addr)
+    end
+
+    function commandHandlers.dissect_structure(params)
+        local addr = resolveAddr(params.address); if not addr then return errResp("Invalid address") end
+        local size = clampInt(params.size, 256, 1, 65536)
+        local ok, struct = pcall(createStructure, "MCP_TempStruct"); if not ok or not struct then return errResp("Failed to create structure") end
+        local elements = {}
+        local okBody, bodyErr = pcall(function()
+            struct.autoGuess(addr, 0, size)
+            for i = 0, (struct.Count or 0) - 1 do
+                local elem = struct.Element[i]
+                if elem then
+                    local okV, val = pcall(readStructElementValue, elem, addr); if not okV then val = nil end
+                    local off = elem.Offset or 0
+                    elements[#elements + 1] = { offset = off, hex_offset = sformat("+0x%X", off), name = elem.Name or "", vartype = elem.Vartype, vartype_name = vartypeName(elem.Vartype), bytesize = elem.Bytesize, current_value = type(val) == "string" and sanitizeForJson(val) or val }
+                end
             end
-        end
-    end)
-    safeDestroy(struct)
-    if not okBody then return { success = false, base_address = toHex(addr), error = "dissect_structure failed: " .. tostring(bodyErr) } end
-    return { success = true, base_address = toHex(addr), size_analyzed = size, element_count = #elements, elements = elements }
+        end)
+        safeDestroy(struct)
+        if not okBody then return { success = false, base_address = toHex(addr), error = "dissect_structure failed: " .. tostring(bodyErr) } end
+        return { success = true, base_address = toHex(addr), size_analyzed = size, element_count = #elements, elements = elements }
+    end
 end
 
 function commandHandlers.get_thread_list(params)
