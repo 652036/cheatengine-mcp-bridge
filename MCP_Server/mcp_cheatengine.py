@@ -132,10 +132,20 @@ def debug_log(msg):
 
 def format_result(result):
     """Format CE Bridge result as a compact JSON string, raising CEBridgeError on tool failure."""
+    if isinstance(result, str):
+        if '"success":false' in result or '"success": false' in result:
+            try:
+                decoded = _pipe._DECODE_JSON(result)
+            except json.JSONDecodeError:
+                decoded = None
+            if isinstance(decoded, dict) and decoded.get("success") is False:
+                msg = decoded.get("error") or decoded.get("message") or "Cheat Engine command failed"
+                raise CEBridgeError(str(msg), error_code=decoded.get("error_code"), error_data=decoded)
+        return result
     if isinstance(result, dict) and result.get("success") is False:
         msg = result.get("error") or result.get("message") or "Cheat Engine command failed"
         raise CEBridgeError(str(msg), error_code=result.get("error_code"), error_data=result)
-    return result if isinstance(result, str) else _ENCODE_JSON(result)
+    return _ENCODE_JSON(result)
 
 
 def _read_int_env(name: str, default: int) -> int:
@@ -490,13 +500,17 @@ class CEBridgeClient(_pipe.PipeClient):
                 self._idle_deadline = None
         super().close()
 
-    def send_command(self, method, params=None, timeout_ms=None, max_retries=2):
+    def send_command(self, method, params=None, timeout_ms=None, max_retries=2, raw=False):
         """Send command to CE Bridge with one shared deadline and replay-safety guarantees."""
         attempts = max(1, int(max_retries))
         budget_ms = CE_READ_TIMEOUT_MS if timeout_ms is None else timeout_ms
         deadline = time.monotonic() + budget_ms / 1000.0
         request_params = params or {}
         replay_safe = method in RETRY_SAFE_METHODS and not (method == "get_process_info" and bool(request_params.get("refresh_symbols")))
+        raw_frame = None
+        request_id = 0
+        used_handle = None
+        may_have_been_sent = False
         self._acquire_lock(deadline=deadline)
         try:
             last_error = None
@@ -505,6 +519,7 @@ class CEBridgeClient(_pipe.PipeClient):
                     break
                 if not self.handle and not self.connect(deadline=deadline):
                     raise ConnectionError(f"Cheat Engine Bridge is not reachable on {PIPE_NAME}: {self.last_connect_error or 'connection deadline elapsed'}")
+                used_handle = self.handle
                 self._next_request_id += 1
                 request_id, may_have_been_sent = self._next_request_id, False
                 try:
@@ -512,17 +527,8 @@ class CEBridgeClient(_pipe.PipeClient):
                     if time.monotonic() >= deadline:
                         raise TimeoutError(f"CE request deadline elapsed ({budget_ms} ms)")
                     may_have_been_sent = True
-                    response, has_error = self._exchange_frame(frame, request_id, deadline, max_response_bytes=MAX_RESPONSE_BYTES)
-                    if has_error:
-                        err_obj = response["error"]
-                        if isinstance(err_obj, dict):
-                            raise CEBridgeError(
-                                str(err_obj.get("message", "Unknown CE error")),
-                                error_code=err_obj.get("code"),
-                                error_data=err_obj.get("data"),
-                            )
-                        raise CEBridgeError(str(err_obj))
-                    return response["result"] if "result" in response else response
+                    raw_frame = self._exchange_raw_frame(frame, deadline, max_response_bytes=MAX_RESPONSE_BYTES)
+                    break
                 except (pywintypes.error, TimeoutError, ConnectionError) as e:
                     self.close()
                     last_error = e if isinstance(e, ConnectionError) else ConnectionError(f"Pipe Communication failed: {e}")
@@ -530,9 +536,38 @@ class CEBridgeClient(_pipe.PipeClient):
                         raise ConnectionError(f"{last_error} - '{method}' may have reached CE and is not safe to retry automatically. Verify the target state before repeating it.") from e
                     if attempt >= attempts - 1:
                         break
-            raise last_error or ConnectionError(f"CE request deadline elapsed ({budget_ms} ms)")
+            if raw_frame is None:
+                raise last_error or ConnectionError(f"CE request deadline elapsed ({budget_ms} ms)")
         finally:
             self._release_lock()
+
+        try:
+            if raw:
+                raw_result, response, has_error = self._extract_raw_result(raw_frame, request_id)
+            else:
+                raw_result = None
+                response, has_error = self._decode_response_frame(raw_frame, request_id)
+        except ConnectionError as e:
+            with self._lock:
+                if self.handle is used_handle and self.handle is not None:
+                    self.close()
+            if may_have_been_sent and not replay_safe:
+                raise ConnectionError(f"{e} - '{method}' may have reached CE and is not safe to retry automatically. Verify the target state before repeating it.") from e
+            raise
+
+        if raw_result is not None:
+            return raw_result
+        if has_error:
+            err_obj = response["error"]
+            if isinstance(err_obj, dict):
+                raise CEBridgeError(
+                    str(err_obj.get("message", "Unknown CE error")),
+                    error_code=err_obj.get("code"),
+                    error_data=err_obj.get("data"),
+                )
+            raise CEBridgeError(str(err_obj))
+        result_val = response["result"] if "result" in response else response
+        return _ENCODE_JSON(result_val) if raw else result_val
 
 
 ce_client = CEBridgeClient()
@@ -563,7 +598,7 @@ def _p(name: str, typ: Any, desc: str, default: Any = _EMPTY, bounds: Any = None
 
 def _reg_simple(name: str, doc: str, specs=(), *, max_retries: int | None = None, timeout_clamp: tuple[int, int] | None = None):
     """Register a forwarding/validating MCP tool with exact Python signature & FastMCP JSON Schema."""
-    send_kw = {} if max_retries is None else {"max_retries": max_retries}
+    send_kw = {"raw": True} if max_retries is None else {"max_retries": max_retries, "raw": True}
     if not specs:
         def tool_fn() -> str:
             return format_result(ce_client.send_command(name, **send_kw))
@@ -931,7 +966,7 @@ def _window_scan(method: str, base: dict, limit: int, max_limit: int, start_addr
     )
     valid_size = _validate_scan_budget(size, "size", allow_zero=True)
     _put_opt(base, truthy=(("start_address", start_address), ("size", valid_size)))
-    return format_result(ce_client.send_command(method, base, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1))
+    return format_result(ce_client.send_command(method, base, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1, raw=True))
 
 
 def _bp_call(method: str, address: str, id: str | None, capture_registers: bool, capture_stack: bool, stack_depth: int, one_shot: bool, max_hits: int | None, max_triggers: int, conditions: list[BreakpointCondition] | None, **extra) -> str:
@@ -948,7 +983,7 @@ def _bp_call(method: str, address: str, id: str | None, capture_registers: bool,
     }
     if max_hits is not None:
         params["max_hits"] = _validate_int_range(max_hits, "max_hits", 0, 500)
-    return format_result(ce_client.send_command(method, params, timeout_ms=CE_BREAKPOINT_TIMEOUT_MS, max_retries=1))
+    return format_result(ce_client.send_command(method, params, timeout_ms=CE_BREAKPOINT_TIMEOUT_MS, max_retries=1, raw=True))
 
 
 def _check_list_limit(name: str, values, limit: int) -> None:
@@ -966,13 +1001,14 @@ def _check_membership_limits(name: str, entries: Sequence[dict[str, Any]] | None
             _check_list_limit(f"{name}[{index}].values", values, limit)
 
 
-def _eval_lua_cmd(code: str, structured: bool, time_budget_ms: int, max_result_bytes: int = 65536):
+def _eval_lua_cmd(code: str, structured: bool, time_budget_ms: int, max_result_bytes: int = 65536, *, raw: bool = False):
     budget = _validate_int_range(time_budget_ms, "time_budget_ms", 0, 300000)
     cap_bytes = _validate_int_range(max_result_bytes, "max_result_bytes", 1024, 1048576)
     return ce_client.send_command(
         "evaluate_lua",
         {"code": code, "serialize_result": structured, "time_budget_ms": budget, "max_result_bytes": cap_bytes},
         timeout_ms=max(CE_READ_TIMEOUT_MS, budget + 10000) if budget > 0 else None,
+        raw=raw,
     )
 
 
@@ -983,8 +1019,8 @@ def read_pointer(
 ) -> str:
     """Read one pointer at address, or follow a pointer chain if offsets are provided."""
     if offsets:
-        return format_result(ce_client.send_command("read_pointer_chain", {"base": address, "offsets": _validate_pointer_offsets(offsets)}))
-    return format_result(ce_client.send_command("read_pointer", {"address": address}))
+        return format_result(ce_client.send_command("read_pointer_chain", {"base": address, "offsets": _validate_pointer_offsets(offsets)}, raw=True))
+    return format_result(ce_client.send_command("read_pointer", {"address": address}, raw=True))
 
 
 @threaded_tool()
@@ -1000,7 +1036,7 @@ def scan_all(
     params = {"value": value, "type": type, "protection": protection, "max_scan": _validate_scan_budget(max_scan, "max_scan")}
     valid_size = _validate_scan_budget(size, "size", allow_zero=True)
     _put_opt(params, truthy=(("start_address", start_address), ("size", valid_size)))
-    return format_result(ce_client.send_command("scan_all", params))
+    return format_result(ce_client.send_command("scan_all", params, raw=True))
 
 
 @threaded_tool()
@@ -1023,7 +1059,7 @@ def next_scan(
         "force_initialize": bool(force_initialize),
     }
     _put_opt(params, not_none=(("value", value), ("value2", value2)))
-    return format_result(ce_client.send_command("next_scan", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1))
+    return format_result(ce_client.send_command("next_scan", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1, raw=True))
 
 
 @threaded_tool()
@@ -1066,7 +1102,7 @@ def start_mem_scan(
         not_none=(("value", value), ("value2", value2), ("alignment", valid_align)),
         bool_opt=(("mem_private", mem_private), ("mem_image", mem_image), ("mem_mapped", mem_mapped)),
     )
-    return format_result(ce_client.send_command("start_mem_scan", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1))
+    return format_result(ce_client.send_command("start_mem_scan", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1, raw=True))
 
 
 @threaded_tool()
@@ -1140,7 +1176,7 @@ def scan_objects(
     )
     if cursor is not None and cursor != "":
         params["cursor"] = cursor
-    return format_result(ce_client.send_command("scan_objects", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1))
+    return format_result(ce_client.send_command("scan_objects", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1, raw=True))
 
 
 @threaded_tool()
@@ -1168,7 +1204,7 @@ def aob_scan(
     }
     valid_size = _validate_scan_budget(size, "size", allow_zero=True)
     _put_opt(params, truthy=(("start_address", start_address), ("size", valid_size)))
-    return format_result(ce_client.send_command("aob_scan", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1))
+    return format_result(ce_client.send_command("aob_scan", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1, raw=True))
 
 
 @threaded_tool()
@@ -1264,7 +1300,7 @@ def evaluate_lua(
 ) -> str:
     """Execute Lua code in Cheat Engine with an anti-freeze watchdog (time_budget_ms 0..300000, 0 disables).
     Set structured=True to preserve table results; blocking native C calls report overrun upon return."""
-    return format_result(_eval_lua_cmd(code, structured, time_budget_ms, max_result_bytes))
+    return format_result(_eval_lua_cmd(code, structured, time_budget_ms, max_result_bytes, raw=True))
 
 
 @threaded_tool()
@@ -1279,7 +1315,7 @@ def auto_assemble(
         if not script:
             raise ValueError("script is required unless disable=True")
         params["script"] = script
-    return format_result(ce_client.send_command("auto_assemble", params))
+    return format_result(ce_client.send_command("auto_assemble", params, raw=True))
 
 
 @threaded_tool()

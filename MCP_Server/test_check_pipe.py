@@ -664,6 +664,70 @@ class ImportAndBackoffTests(unittest.TestCase):
         self.assertIn("cancelled", client.last_connect_error.lower())
         slp.assert_not_called()
 
+    def test_extract_raw_result_canonical_fast_path_skips_json_decode(self):
+        cases = (
+            (1, b'{"jsonrpc":"2.0","id":1,"result":{"success":true,"data":"48 8B 05"}}', '{"success":true,"data":"48 8B 05"}'),
+            (2, b'{"jsonrpc":"2.0","id":2,"result":[1,2,3]}', "[1,2,3]"),
+            (3, b'{"jsonrpc":"2.0","id":3,"result":"hello"}', '"hello"'),
+            (4, b'{"jsonrpc":"2.0","id":4,"result":true}', "true"),
+            (5, b'{"jsonrpc":"2.0","id":5,"result":false}', "false"),
+            (6, b'{"jsonrpc":"2.0","id":6,"result":null}', "null"),
+        )
+        with patch.object(check_pipe, "_DECODE_JSON", side_effect=AssertionError("fast-path must not call _DECODE_JSON")):
+            for req_id, raw_frame, expected_slice in cases:
+                with self.subTest(req_id=req_id):
+                    raw_res, decoded, has_error = check_pipe.PipeClient._extract_raw_result(raw_frame, req_id)
+                    self.assertEqual(raw_res, expected_slice)
+                    self.assertIsNone(decoded)
+                    self.assertFalse(has_error)
+
+    def test_extract_raw_result_falls_back_for_errors_non_canonical_and_invalid_frames(self):
+        # 1. Error envelope with matching id
+        raw_res, decoded, has_error = check_pipe.PipeClient._extract_raw_result(
+            b'{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"Method not found"}}', 7
+        )
+        self.assertIsNone(raw_res)
+        self.assertTrue(has_error)
+        self.assertEqual(decoded["error"]["code"], -32601)
+
+        # 2. Error envelope with null id
+        raw_res, decoded, has_error = check_pipe.PipeClient._extract_raw_result(
+            b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}', 7
+        )
+        self.assertIsNone(raw_res)
+        self.assertTrue(has_error)
+        self.assertIsNone(decoded["id"])
+
+        # 3. Non-canonical key order
+        raw_res, decoded, has_error = check_pipe.PipeClient._extract_raw_result(
+            b'{"jsonrpc":"2.0","result":{"success":true},"id":8}', 8
+        )
+        self.assertIsNone(raw_res)
+        self.assertFalse(has_error)
+        self.assertEqual(decoded["result"], {"success": True})
+
+        # 4. Whitespace / pretty-printed envelope
+        raw_res, decoded, has_error = check_pipe.PipeClient._extract_raw_result(
+            b'{"jsonrpc": "2.0", "id": 9, "result": {"ok": true}}', 9
+        )
+        self.assertIsNone(raw_res)
+        self.assertFalse(has_error)
+        self.assertEqual(decoded["result"], {"ok": True})
+
+        # 5. Mismatched id raises ConnectionError
+        with self.assertRaisesRegex(ConnectionError, "Mismatched response id"):
+            check_pipe.PipeClient._extract_raw_result(b'{"jsonrpc":"2.0","id":99,"result":{"ok":true}}', 10)
+
+        # 6. Truncated / invalid JSON raises ConnectionError
+        for bad in (
+            b'{"jsonrpc":"2.0","id":11,"result":{"ok":true',
+            b'{"jsonrpc":"2.0","id":11,"result":bogus}',
+            b'not json at all',
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ConnectionError, "Invalid JSON"):
+                    check_pipe.PipeClient._extract_raw_result(bad, 11)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

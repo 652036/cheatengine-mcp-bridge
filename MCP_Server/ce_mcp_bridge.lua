@@ -738,8 +738,8 @@ do
         else return lschar(0xF0 + (n >> 18), 0x80 + ((n >> 12) & 0x3F), 0x80 + ((n >> 6) & 0x3F), 0x80 + (n & 0x3F)) end
     end
 
-    unescapeJsonString = function(s)
-        local nextEsc = lsfind(s, "\\", 1, true)
+    unescapeJsonString = function(s, firstEsc)
+        local nextEsc = firstEsc or lsfind(s, "\\", 1, true)
         if not nextEsc then return s end
         local out, nOut, i, len = {}, 0, 1, #s
         while nextEsc do
@@ -781,17 +781,21 @@ do
         return pos, b
     end
 
-    local function decode_string(str, pos)
+    local function decode_string(str, pos, firstEsc)
         local startpos = pos + 1
-        local endpos = lsfind(str, '["\\]', startpos)
-        if not endpos then return nil, "expected closing quote" end
-        if lsbyte(str, endpos) == 34 then return lssub(str, startpos, endpos - 1), endpos + 1 end
+        local endpos = firstEsc
+        if endpos == nil then
+            endpos = lsfind(str, '["\\]', startpos)
+            if not endpos then return nil, "expected closing quote" end
+            if lsbyte(str, endpos) == 34 then return lssub(str, startpos, endpos - 1), endpos + 1 end
+        end
+        local firstEscRel = endpos - startpos + 1
         while true do
             endpos = lsfind(str, '["\\]', endpos + 2)
             if not endpos then return nil, "expected closing quote" end
             if lsbyte(str, endpos) == 34 then break end
         end
-        local s, err = unescapeJsonString(lssub(str, startpos, endpos - 1))
+        local s, err = unescapeJsonString(lssub(str, startpos, endpos - 1), firstEscRel)
         if not s then return nil, err end
         return s, endpos + 1
     end
@@ -835,8 +839,10 @@ do
             local e = lsfind(str, '["\\]', pos + 1)
             if e and lsbyte(str, e) == 34 then
                 key, pos = lssub(str, pos + 1, e - 1), e + 1
+            elseif not e then
+                return nil, "expected closing quote"
             else
-                key, pos = decode_string(str, pos)
+                key, pos = decode_string(str, pos, e)
                 if not key then return nil, pos or "expected string key" end
             end
             b = lsbyte(str, pos)
@@ -869,7 +875,8 @@ do
         if b == 34 then
             local e = lsfind(str, '["\\]', pos + 1)
             if e and lsbyte(str, e) == 34 then return lssub(str, pos + 1, e - 1), e + 1 end
-            return decode_string(str, pos)
+            if not e then return nil, "expected closing quote" end
+            return decode_string(str, pos, e)
         elseif b == 123 then return decode_object(str, pos, len, depth)
         elseif b == 91 then return decode_array(str, pos, len, depth)
         elseif (b >= 48 and b <= 57) or b == 45 then
@@ -4007,16 +4014,19 @@ do
         local _, watchKey, watchInfo, err = resolveActiveWatch(params, "No active watch found for this address")
         if err then return err end
         local maxResults = clampInt(params.max_results, 1000, 1, 10000)
-        local allEntries = {}
-        if watchInfo.buffered_logs then for i = 1, #watchInfo.buffered_logs do allEntries[#allEntries + 1] = watchInfo.buffered_logs[i] end end
+        local buffered = watchInfo.buffered_logs
         local okLog, logs = pcall(dbvm_watch_retrievelog, watchInfo.id)
-        if okLog and logs then for i = 1, #logs do allEntries[#allEntries + 1] = logs[i] end end
-        local totalEntries = #allEntries
-        local limit = mmin(totalEntries, maxResults)
+        pcall(dbvm_watch_disable, watchInfo.id)
+        serverState.active_watches[watchKey] = nil
+        local nBuf = (type(buffered) == "table") and #buffered or 0
+        local nLog = (okLog and type(logs) == "table") and #logs or 0
+        local totalHits = nBuf + nLog
+        local limit = mmin(totalHits, maxResults)
         local results, disasmCache, lastYield = {}, {}, getTickCount()
         for i = 1, limit do
             if (i & 63) == 0 then lastYield = maybePumpUi(lastYield, 25) end
-            local entry, instr = allEntries[i], "???"
+            local entry = (i <= nBuf) and buffered[i] or logs[i - nBuf]
+            local instr = "???"
             if entry.RIP then
                 local cached = disasmCache[entry.RIP]
                 if cached == nil then local okD, d = pcall(disassemble, entry.RIP); cached = (okD and d) or "???"; disasmCache[entry.RIP] = cached end
@@ -4024,11 +4034,10 @@ do
             end
             results[i] = { hit_number = i, instruction_address = entry.RIP and toHex(entry.RIP) or nil, instruction = instr, registers = formatDbvmRegs(entry, false) }
         end
-        pcall(dbvm_watch_disable, watchInfo.id); serverState.active_watches[watchKey] = nil
         return {
             success = true, virtual_address = watchKey, physical_address = toHex(watchInfo.physical), mode = watchInfo.mode,
-            hit_count = #results, total_entries = totalEntries, truncated = totalEntries > #results,
-            duration_seconds = os.time() - (watchInfo.start_time or os.time()), hits = results,
+            hit_count = #results, total_hits = totalHits, truncated = totalHits > #results,
+            duration_seconds = os.time() - (watchInfo.start_time or os.time()), hits = json.array(results),
             note = #results > 0 and "Found instructions that accessed the memory" or "No accesses detected during monitoring",
         }
     end
@@ -4047,14 +4056,28 @@ commandHandlers.get_status = commandHandlers.status
 -- ============================================================================
 -- MAIN COMMAND PROCESSOR
 -- ============================================================================
-local function encodeResponse(payload, id)
-    local ok, encoded = pcall(json.encode, payload); if ok and encoded then return encoded end
-    local ok2, encoded2 = pcall(json.encode, { jsonrpc = "2.0", error = { code = -32603, message = "Response serialization failed: " .. tostring(encoded) }, id = id })
-    return (ok2 and encoded2) or '{"jsonrpc":"2.0","error":{"code":-32603,"message":"Response serialization failed"},"id":null}'
+local function encodeId(id)
+    if id == nil then return "null" end
+    local ok, encoded = pcall(json.encode, id)
+    return (ok and encoded) or "null"
 end
 
 local function encodeRpcError(code, message, id)
-    return encodeResponse({ jsonrpc = "2.0", error = { code = code, message = message }, id = id or JSON_NULL }, id), code
+    local idJson = encodeId(id)
+    local okMsg, msgJson = pcall(json.encode, tostring(message or ""))
+    if okMsg and msgJson then
+        return '{"jsonrpc":"2.0","id":' .. idJson .. ',"error":{"code":' .. tostring(code) .. ',"message":' .. msgJson .. '}}', code
+    end
+    return '{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Response serialization failed"}}', code
+end
+
+local function encodeResponse(result, id)
+    local ok, encoded = pcall(json.encode, result)
+    if ok and encoded then
+        return '{"jsonrpc":"2.0","id":' .. encodeId(id) .. ',"result":' .. encoded .. '}'
+    end
+    local errJson = encodeRpcError(-32603, "Response serialization failed: " .. tostring(encoded), id)
+    return errJson
 end
 
 local function dispatchRequest(jsonRequest)
@@ -4070,7 +4093,7 @@ local function dispatchRequest(jsonRequest)
     if not handler then return encodeRpcError(-32601, "Method not found: " .. ssub(method, 1, 128), id) end
     local ok2, result = pcall(handler, params)
     if not ok2 then return encodeRpcError(-32603, "Internal error: " .. tostring(result), id) end
-    return encodeResponse({ jsonrpc = "2.0", result = result, id = id }, id)
+    return encodeResponse(result, id)
 end
 
 local function executeCommand(jsonRequest)

@@ -3278,18 +3278,59 @@ def test_transport_and_payload_caps():
           r_bph.get("total_hits") == 7 and r_bph.get("truncated") is True and
           r_bph["hits"][0]["index"] == 4, r_bph)
 
-    # 7. stop_dbvm_watch max_results cap & total_entries
+    # 7. stop_dbvm_watch max_results cap, immediate disable, json.array, and total_hits
     rt.execute('''
+        _G.__dbvm_disable_order = {}
+        local orig_disable = _G.dbvm_watch_disable
+        local orig_disasm = _G.disassemble
+        _G.dbvm_watch_disable = function(id)
+            _G.__dbvm_disable_order[#_G.__dbvm_disable_order + 1] = "disable"
+            if orig_disable then return orig_disable(id) end
+        end
+        _G.disassemble = function(addr)
+            _G.__dbvm_disable_order[#_G.__dbvm_disable_order + 1] = "disasm"
+            if _G.__CE_MCP_BRIDGE_STATE.active_watches["0x140001000"] ~= nil then
+                _G.__dbvm_disable_order[#_G.__dbvm_disable_order + 1] = "watch_still_active"
+            end
+            return orig_disasm(addr)
+        end
         _G.__CE_MCP_BRIDGE_STATE.active_watches["0x140001000"] = {
             id = 1, virtual = 0x140001000, physical = 0x20001000, mode = "w", max_entries = 100, start_time = os.time()
         }
     ''')
     r_dbvm = call("stop_dbvm_watch", {"address": "0x140001000", "max_results": 3})
-    check("stop_dbvm_watch caps results with max_results and reports total_entries & truncated",
+    disable_order = list(rt.eval("_G.__dbvm_disable_order").values())
+    check("stop_dbvm_watch caps results with max_results and reports total_hits & truncated",
           r_dbvm.get("success") is True and r_dbvm.get("hit_count") == 3 and
-          r_dbvm.get("total_entries") == 10 and r_dbvm.get("truncated") is True, r_dbvm)
+          r_dbvm.get("total_hits") == 10 and r_dbvm.get("truncated") is True and
+          isinstance(r_dbvm.get("hits"), list) and len(r_dbvm["hits"]) == 3, r_dbvm)
+    check("stop_dbvm_watch disables watch and clears active_watches before disassembling hits",
+          len(disable_order) >= 2 and disable_order[0] == "disable" and "watch_still_active" not in disable_order,
+          disable_order)
 
-    # 8. evaluate_lua max_result_bytes truncation (string & table)
+    # 8. Canonical JSON-RPC 2.0 response envelope
+    raw_ping = execute(json.dumps({"jsonrpc": "2.0", "id": 77, "method": "ping", "params": {}}))
+    check("dispatchRequest emits canonical JSON-RPC 2.0 envelope prefix",
+          isinstance(raw_ping, str) and raw_ping.startswith('{"jsonrpc":"2.0","id":77,"result":') and raw_ping.endswith("}"),
+          raw_ping[:120])
+
+    # 9. Escaped JSON string decoding equivalence (single-pass prefix scan)
+    long_prefix = "A" * 4096
+    raw_esc_req = (
+        '{"jsonrpc":"2.0","id":79,"method":"evaluate_lua","params":{"code":"return [==['
+        + long_prefix
+        + '\\n\\t\\"ok\\"\\u0041\\uD83D\\uDE00]==]"}}'
+    )
+    r_esc = json.loads(execute(raw_esc_req))["result"]
+    check("json.decode preserves escaped string decoding with long prefix & surrogate pairs",
+          r_esc.get("success") is True and r_esc.get("result") == (long_prefix + '\n\t"ok"A\U0001F600'),
+          r_esc)
+    raw_bad_str = execute('{"jsonrpc":"2.0","id":78,"method":"ping","params":{"k":"unterminated}}')
+    parsed_bad = json.loads(raw_bad_str)
+    check("json.decode still rejects unterminated escaped/plain strings with -32700",
+          parsed_bad.get("error", {}).get("code") == -32700, parsed_bad)
+
+    # 10. evaluate_lua max_result_bytes truncation (string & table)
     r_ev_str = call("evaluate_lua", {"code": "return string.rep('A', 2000)", "max_result_bytes": 1024})
     check("evaluate_lua truncates oversized string result at max_result_bytes",
           r_ev_str.get("success") is True and r_ev_str.get("truncated") is True and

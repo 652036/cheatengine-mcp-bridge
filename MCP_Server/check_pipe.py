@@ -574,7 +574,8 @@ class PipeClient:
             raise ValueError(f"Request too large: {len(req_json)} bytes (limit < {max_req} bytes)")
         return _PACK_U32(len(req_json)) + req_json
 
-    def _exchange_frame(self, frame, expected_id, deadline, *, max_response_bytes=None):
+    def _exchange_raw_frame(self, frame, deadline, *, max_response_bytes=None):
+        """Send a framed request and read the length-prefixed raw response payload bytes."""
         self._write(frame, deadline=deadline)
         resp_len = _UNPACK_U32(self._read(4, deadline=deadline))[0]
         if resp_len == 0:
@@ -582,9 +583,14 @@ class PipeClient:
         max_resp = MAX_RESPONSE_BYTES if max_response_bytes is None else max_response_bytes
         if resp_len > max_resp:
             raise ConnectionError(f"Response too large: {resp_len} bytes (limit {max_resp}). Ask for less data, e.g. a smaller 'max'/'count'/'size'.")
-        raw = self._read(resp_len, deadline=deadline)
+        return self._read(resp_len, deadline=deadline)
+
+    @staticmethod
+    def _decode_response_frame(raw, expected_id):
+        """Decode and validate a raw JSON-RPC response frame into (response_dict, has_error)."""
+        text = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
         try:
-            response = _DECODE_JSON(raw.decode("utf-8", errors="replace"))
+            response = _DECODE_JSON(text)
         except json.JSONDecodeError as exc:
             raise ConnectionError(f"Invalid JSON received from CE: {exc}") from exc
         if not isinstance(response, dict):
@@ -594,6 +600,36 @@ class PipeClient:
         if not ((type(resp_id) is int and resp_id == expected_id) or (has_error and resp_id is None)):
             raise ConnectionError(f"Mismatched response id from CE (expected {expected_id}, got {resp_id})")
         return response, has_error
+
+    @classmethod
+    def _extract_raw_result(cls, raw, expected_id):
+        """O(1) raw JSON 'result' slice extraction for canonical JSON-RPC 2.0 envelopes.
+
+        Returns (raw_result_str, None, False) on canonical fast-path hit, or falls back to
+        _DECODE_JSON for error envelopes, non-canonical key orders, or invalid frames,
+        returning (None, response_dict, has_error).
+        """
+        text = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
+        if type(expected_id) is int:
+            prefix = f'{{"jsonrpc":"2.0","id":{expected_id},"result":'
+            if text.startswith(prefix) and text.endswith("}"):
+                start = len(prefix)
+                end = len(text) - 1
+                if end > start:
+                    first, last = text[start], text[end - 1]
+                    if (
+                        (first == "{" and last == "}")
+                        or (first == "[" and last == "]")
+                        or (first == '"' and last == '"' and (end - start) >= 2)
+                        or text[start:end] in ("true", "false", "null")
+                    ):
+                        return text[start:end], None, False
+        response, has_error = cls._decode_response_frame(text, expected_id)
+        return None, response, has_error
+
+    def _exchange_frame(self, frame, expected_id, deadline, *, max_response_bytes=None):
+        raw = self._exchange_raw_frame(frame, deadline, max_response_bytes=max_response_bytes)
+        return self._decode_response_frame(raw, expected_id)
 
     def call(self, method, params=None, timeout_ms=None):
         deadline = time.monotonic() + (self.timeout_ms if timeout_ms is None else max(1, int(timeout_ms))) / 1000.0

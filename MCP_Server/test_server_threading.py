@@ -1028,6 +1028,89 @@ class ComplianceAndTransportTests(unittest.TestCase):
                 {"address": "0x401000", "min_bytes": 8, "max_bytes": 32, "time_budget_ms": 2000, "use_native": True},
             )
 
+    def test_send_command_raw_pass_through_and_lock_released_before_decode(self):
+        client = server.CEBridgeClient()
+        client.handle = object()
+        lock_free_during_decode = []
+        raw_frame = b'{"jsonrpc":"2.0","id":1,"result":{"success":true,"data":"AA BB"}}'
+
+        # 1. raw=True skips _DECODE_JSON on canonical envelope and returns exact raw slice
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "_exchange_raw_frame", return_value=raw_frame), \
+             patch.object(server._pipe, "_DECODE_JSON", side_effect=AssertionError("must not decode canonical raw")):
+            res_raw = client.send_command("read_memory", {"address": "0x401000"}, max_retries=1, raw=True)
+        self.assertEqual(res_raw, '{"success":true,"data":"AA BB"}')
+
+        # 2. raw=False releases client._lock BEFORE _decode_response_frame runs
+        client._next_request_id = 0
+        orig_decode = client._decode_response_frame
+
+        def spy_decode(raw_bytes, expected_id):
+            acquired = client._lock.acquire(blocking=False)
+            lock_free_during_decode.append(acquired)
+            if acquired:
+                client._lock.release()
+            return orig_decode(raw_bytes, expected_id)
+
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "_exchange_raw_frame", return_value=raw_frame), \
+             patch.object(client, "_decode_response_frame", side_effect=spy_decode):
+            res_dict = client.send_command("status", max_retries=1, raw=False)
+        self.assertEqual(res_dict, {"success": True, "data": "AA BB"})
+        self.assertEqual(lock_free_during_decode, [True])
+
+        # 3. raw=True still raises CEBridgeError on JSON-RPC error envelope
+        client._next_request_id = 0
+        err_frame = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}'
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "_exchange_raw_frame", return_value=err_frame):
+            with self.assertRaises(server.CEBridgeError) as cm:
+                client.send_command("unknown", max_retries=1, raw=True)
+        self.assertEqual(cm.exception.error_code, -32601)
+
+    def test_forwarding_tools_use_raw_true_and_metadata_tools_keep_raw_false(self):
+        # Forwarding tools pass raw=True
+        with patch.object(server.ce_client, "send_command", return_value='{"success":true}') as send:
+            server.read_memory("0x401000", 16)
+            self.assertTrue(send.call_args.kwargs.get("raw"))
+            server.ping()
+            self.assertTrue(send.call_args.kwargs.get("raw"))
+            server.evaluate_lua("return 1")
+            self.assertTrue(send.call_args.kwargs.get("raw"))
+            server.auto_assemble("nop")
+            self.assertTrue(send.call_args.kwargs.get("raw"))
+            server.stop_dbvm_watch("0x401000")
+            self.assertTrue(send.call_args.kwargs.get("raw"))
+            server.scan_objects(mode="addresses", addresses=["0x401000"])
+            self.assertTrue(send.call_args.kwargs.get("raw"))
+
+        # status, evaluate_lua_file, auto_assemble_file keep raw=False
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = Path(tmpdir) / "s.lua"
+            script.write_text("return 1", encoding="utf-8")
+            with patch.dict(os.environ, {"CE_MCP_ALLOWED_FILE_ROOTS": tmpdir}, clear=False), \
+                 patch.object(server.ce_client, "send_command", return_value={"success": True}) as send:
+                st = json.loads(server.status())
+                self.assertFalse(send.call_args.kwargs.get("raw", False))
+                self.assertIn("mcp_client", st)
+
+                ev = json.loads(server.evaluate_lua_file(str(script)))
+                self.assertFalse(send.call_args.kwargs.get("raw", False))
+                self.assertIn("source_file", ev)
+
+                aa = json.loads(server.auto_assemble_file(str(script)))
+                self.assertFalse(send.call_args.kwargs.get("raw", False))
+                self.assertIn("source_file", aa)
+
+        # format_result still raises CEBridgeError on raw Lua {"success":false} strings,
+        # without false-positiving when '"success":false' appears inside a nested string value
+        with self.assertRaises(server.CEBridgeError) as cm:
+            server.format_result('{"success":false,"error":"Invalid address"}')
+        self.assertIn("Invalid address", str(cm.exception))
+
+        benign_raw = '{"success":true,"value":"literal \\"success\\":false inside text"}'
+        self.assertEqual(server.format_result(benign_raw), benign_raw)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
