@@ -728,6 +728,14 @@ class ImportAndBackoffTests(unittest.TestCase):
                 with self.assertRaisesRegex(ConnectionError, "Invalid JSON"):
                     check_pipe.PipeClient._extract_raw_result(bad, 11)
 
+        # 7. Dual result+error envelope must NOT take the raw fast-path
+        raw_res, decoded, has_error = check_pipe.PipeClient._extract_raw_result(
+            b'{"jsonrpc":"2.0","id":12,"result":{"ok":true},"error":{"code":-32000,"message":"boom"}}', 12
+        )
+        self.assertIsNone(raw_res)
+        self.assertTrue(has_error)
+        self.assertEqual(decoded["error"]["code"], -32000)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

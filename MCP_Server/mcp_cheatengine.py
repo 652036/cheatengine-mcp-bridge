@@ -214,9 +214,9 @@ class ScanObjectFilter(TypedDict, total=False):
         Field(description="Comparison operator."),
     ]
     value: Annotated[int | float | str, Field(description="Comparison target value (or lower bound for 'between').")]
-    value2: Annotated[int | float, Field(description="Upper bound for 'between' operator.")]
-    min: Annotated[int | float, Field(description="Alias for lower bound in 'between' operator.")]
-    max: Annotated[int | float, Field(description="Alias for upper bound in 'between' operator.")]
+    value2: Annotated[int | float | str, Field(description="Upper bound for 'between' operator.")]
+    min: Annotated[int | float | str, Field(description="Alias for lower bound in 'between' operator.")]
+    max: Annotated[int | float | str, Field(description="Alias for upper bound in 'between' operator.")]
     values: Annotated[list[int | float | str], Field(max_length=4096, description="Allowed values for 'in' operator.")]
     mask: Annotated[int | str, Field(description="Bitmask for 'mask_eq' operator.")]
     case_sensitive: Annotated[bool, Field(description="Whether string/wstring comparisons are case-sensitive.")]
@@ -507,53 +507,62 @@ class CEBridgeClient(_pipe.PipeClient):
         deadline = time.monotonic() + budget_ms / 1000.0
         request_params = params or {}
         replay_safe = method in RETRY_SAFE_METHODS and not (method == "get_process_info" and bool(request_params.get("refresh_symbols")))
-        raw_frame = None
-        request_id = 0
-        used_handle = None
-        may_have_been_sent = False
-        self._acquire_lock(deadline=deadline)
-        try:
-            last_error = None
-            for attempt in range(attempts):
-                if time.monotonic() >= deadline:
-                    break
-                if not self.handle and not self.connect(deadline=deadline):
-                    raise ConnectionError(f"Cheat Engine Bridge is not reachable on {PIPE_NAME}: {self.last_connect_error or 'connection deadline elapsed'}")
-                used_handle = self.handle
-                self._next_request_id += 1
-                request_id, may_have_been_sent = self._next_request_id, False
-                try:
-                    frame = self._encode_frame(request_id, method, request_params, auth_token=CE_AUTH_TOKEN, max_request_bytes=MAX_REQUEST_BYTES)
+        attempt = 0
+        last_error = None
+        while attempt < attempts:
+            raw_frame = None
+            request_id = 0
+            used_handle = None
+            may_have_been_sent = False
+            self._acquire_lock(deadline=deadline)
+            try:
+                while attempt < attempts:
                     if time.monotonic() >= deadline:
-                        raise TimeoutError(f"CE request deadline elapsed ({budget_ms} ms)")
-                    may_have_been_sent = True
-                    raw_frame = self._exchange_raw_frame(frame, deadline, max_response_bytes=MAX_RESPONSE_BYTES)
-                    break
-                except (pywintypes.error, TimeoutError, ConnectionError) as e:
-                    self.close()
-                    last_error = e if isinstance(e, ConnectionError) else ConnectionError(f"Pipe Communication failed: {e}")
-                    if may_have_been_sent and not replay_safe:
-                        raise ConnectionError(f"{last_error} - '{method}' may have reached CE and is not safe to retry automatically. Verify the target state before repeating it.") from e
-                    if attempt >= attempts - 1:
                         break
-            if raw_frame is None:
-                raise last_error or ConnectionError(f"CE request deadline elapsed ({budget_ms} ms)")
-        finally:
-            self._release_lock()
+                    if not self.handle and not self.connect(deadline=deadline):
+                        raise ConnectionError(f"Cheat Engine Bridge is not reachable on {PIPE_NAME}: {self.last_connect_error or 'connection deadline elapsed'}")
+                    used_handle = self.handle
+                    self._next_request_id += 1
+                    request_id, may_have_been_sent = self._next_request_id, False
+                    try:
+                        frame = self._encode_frame(request_id, method, request_params, auth_token=CE_AUTH_TOKEN, max_request_bytes=MAX_REQUEST_BYTES)
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"CE request deadline elapsed ({budget_ms} ms)")
+                        may_have_been_sent = True
+                        raw_frame = self._exchange_raw_frame(frame, deadline, max_response_bytes=MAX_RESPONSE_BYTES)
+                        break
+                    except (pywintypes.error, TimeoutError, ConnectionError) as e:
+                        self.close()
+                        last_error = e if isinstance(e, ConnectionError) else ConnectionError(f"Pipe Communication failed: {e}")
+                        if may_have_been_sent and not replay_safe:
+                            raise ConnectionError(f"{last_error} - '{method}' may have reached CE and is not safe to retry automatically. Verify the target state before repeating it.") from e
+                        attempt += 1
+                if raw_frame is None:
+                    raise last_error or ConnectionError(f"CE request deadline elapsed ({budget_ms} ms)")
+            finally:
+                self._release_lock()
 
-        try:
-            if raw:
-                raw_result, response, has_error = self._extract_raw_result(raw_frame, request_id)
-            else:
-                raw_result = None
-                response, has_error = self._decode_response_frame(raw_frame, request_id)
-        except ConnectionError as e:
-            with self._lock:
-                if self.handle is used_handle and self.handle is not None:
-                    self.close()
-            if may_have_been_sent and not replay_safe:
-                raise ConnectionError(f"{e} - '{method}' may have reached CE and is not safe to retry automatically. Verify the target state before repeating it.") from e
-            raise
+            try:
+                if raw:
+                    raw_result, response, has_error = self._extract_raw_result(raw_frame, request_id)
+                else:
+                    raw_result = None
+                    response, has_error = self._decode_response_frame(raw_frame, request_id)
+                break
+            except ConnectionError as e:
+                wait_s = max(0.05, min(1.0, deadline - time.monotonic()))
+                if self._lock.acquire(timeout=wait_s):
+                    try:
+                        if self.handle is used_handle and self.handle is not None:
+                            self.close()
+                    finally:
+                        self._lock.release()
+                if may_have_been_sent and not replay_safe:
+                    raise ConnectionError(f"{e} - '{method}' may have reached CE and is not safe to retry automatically. Verify the target state before repeating it.") from e
+                last_error = e
+                attempt += 1
+                if attempt >= attempts or time.monotonic() >= deadline:
+                    raise
 
         if raw_result is not None:
             return raw_result

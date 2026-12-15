@@ -612,7 +612,7 @@ class PipeClient:
         text = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
         if type(expected_id) is int:
             prefix = f'{{"jsonrpc":"2.0","id":{expected_id},"result":'
-            if text.startswith(prefix) and text.endswith("}"):
+            if text.startswith(prefix) and text.endswith("}") and ',"error":' not in text:
                 start = len(prefix)
                 end = len(text) - 1
                 if end > start:

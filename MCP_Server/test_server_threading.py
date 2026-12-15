@@ -1111,6 +1111,63 @@ class ComplianceAndTransportTests(unittest.TestCase):
         benign_raw = '{"success":true,"value":"literal \\"success\\":false inside text"}'
         self.assertEqual(server.format_result(benign_raw), benign_raw)
 
+    def test_send_command_retries_replay_safe_on_decode_error_and_fails_fast_on_non_replay_safe(self):
+        client = server.CEBridgeClient()
+        frames = iter([
+            b'{"jsonrpc":"2.0","id":999,"result":{"stale":true}}',
+            b'{"jsonrpc":"2.0","id":2,"result":{"success":true,"ok":1}}',
+        ])
+        reconnects = []
+
+        def fake_connect(*, deadline=None, cancel_event=None):
+            reconnects.append(deadline)
+            client.handle = object()
+            return True
+
+        client.handle = object()
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "connect", side_effect=fake_connect), \
+             patch.object(client, "close", side_effect=lambda: setattr(client, "handle", None)), \
+             patch.object(client, "_exchange_raw_frame", side_effect=lambda *_a, **_kw: next(frames)):
+            res = client.send_command("ping", max_retries=2, raw=True)
+        self.assertEqual(res, '{"success":true,"ok":1}')
+        self.assertEqual(len(reconnects), 1)
+
+        # Non-replay-safe command must NOT retry after decode/id-mismatch ConnectionError
+        client2 = server.CEBridgeClient()
+        client2.handle = object()
+        exchanges = []
+
+        def bad_frame(*_a, **_kw):
+            exchanges.append(1)
+            return b'{"jsonrpc":"2.0","id":999,"result":{"stale":true}}'
+
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client2, "close", side_effect=lambda: setattr(client2, "handle", None)), \
+             patch.object(client2, "_exchange_raw_frame", side_effect=bad_frame):
+            with self.assertRaisesRegex(ConnectionError, "may have reached CE"):
+                client2.send_command("write_integer", {"address": "0x1000", "value": 1}, max_retries=2, raw=True)
+        self.assertEqual(len(exchanges), 1)
+
+    def test_scan_objects_filter_accepts_hex_string_range_bounds_via_fastmcp(self):
+        with patch.object(server.ce_client, "send_command", return_value='{"success":true,"matches":[]}') as send:
+            asyncio.run(
+                server.mcp.call_tool(
+                    "scan_objects",
+                    {
+                        "mode": "addresses",
+                        "addresses": ["0x140001000"],
+                        "filters": [
+                            {"offset": 8, "type": "pointer", "op": "between", "value": "0x10000000", "value2": "0x7FFFFFFF0000"},
+                            {"offset": 16, "type": "qword", "op": "between", "min": "0x100", "max": "0x200"},
+                        ],
+                    },
+                )
+            )
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[1]["filters"][0]["value2"], "0x7FFFFFFF0000")
+        self.assertEqual(send.call_args.args[1]["filters"][1]["max"], "0x200")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
