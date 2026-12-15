@@ -11,8 +11,10 @@ from pathlib import Path
 try:
     import pywintypes, win32api, win32con, win32event, win32file, win32pipe
 except ImportError:
-    print("pywin32 is required: pip install pywin32", file=sys.stderr)
-    sys.exit(2)
+    if __name__ == "__main__":
+        print("pywin32 is required: pip install pywin32", file=sys.stderr)
+        sys.exit(2)
+    raise
 
 DEFAULT_PIPE_NAME = "CE_MCP_Bridge_v99"
 DEFAULT_TIMEOUT_MS, MIN_TIMEOUT_MS = 15000, 1000
@@ -382,8 +384,8 @@ class PipeClient:
             except Exception:
                 pass
 
-    def connect(self, *, deadline=None, pipe_name=None, connect_wait_ms=None, missing_grace_ms=None, retry_delay_ms=50):
-        """Connect using CreateFile-first deadline loop with FILE_FLAG_OVERLAPPED."""
+    def connect(self, *, deadline=None, pipe_name=None, connect_wait_ms=None, missing_grace_ms=None, retry_delay_ms=50, cancel_event=None):
+        """Connect using CreateFile-first deadline loop with capped exponential backoff and FILE_FLAG_OVERLAPPED."""
         self.last_connect_error = None
         if self.handle:
             self.close()
@@ -394,8 +396,23 @@ class PipeClient:
         if deadline is not None:
             connect_deadline = min(connect_deadline, deadline)
         missing_deadline = None
+        busy_slice_ms = 50
+        missing_slice_ms = 10
+        other_cap_ms = min(max(int(retry_delay_ms), 50), 200)
+        other_slice_ms = min(max(int(retry_delay_ms), 1), 25)
+
+        def _sleep_cancellable(delay_s):
+            if delay_s <= 0:
+                return cancel_event is not None and cancel_event.is_set()
+            if cancel_event is not None:
+                return cancel_event.wait(delay_s)
+            time.sleep(delay_s)
+            return False
 
         while time.monotonic() < connect_deadline:
+            if cancel_event is not None and cancel_event.is_set():
+                self.last_connect_error = "connection cancelled"
+                return False
             try:
                 self.handle = win32file.CreateFile(
                     target, win32file.GENERIC_READ | win32file.GENERIC_WRITE,
@@ -410,25 +427,36 @@ class PipeClient:
                 remaining_ms = int((connect_deadline - now) * 1000)
                 if exc.winerror == ERROR_PIPE_BUSY:
                     missing_deadline = None
+                    missing_slice_ms = 10
                     self.last_connect_error = f"pipe is busy (held by another MCP client or tool); wait for idle disconnect or close the other client ({exc})"
                     if remaining_ms <= 0:
                         return False
                     try:
-                        win32pipe.WaitNamedPipe(target, min(remaining_ms, 1000))
+                        win32pipe.WaitNamedPipe(target, min(remaining_ms, busy_slice_ms))
                     except pywintypes.error:
                         pass
+                    busy_slice_ms = min(busy_slice_ms * 2, 200)
                 elif exc.winerror == ERROR_FILE_NOT_FOUND:
+                    busy_slice_ms = 50
                     self.last_connect_error = f"pipe does not exist - is ce_mcp_bridge.lua running in CE? ({exc})"
                     if missing_deadline is None:
                         missing_deadline = min(connect_deadline, now + grace_ms / 1000.0)
                     if now >= missing_deadline or remaining_ms <= 0:
                         return False
-                    time.sleep(min(0.05, missing_deadline - now))
+                    if _sleep_cancellable(min(missing_slice_ms / 1000.0, missing_deadline - now)):
+                        self.last_connect_error = "connection cancelled"
+                        return False
+                    missing_slice_ms = min(missing_slice_ms * 2, 50)
                 else:
+                    busy_slice_ms = 50
+                    missing_slice_ms = 10
                     self.last_connect_error = f"CreateFile failed: {exc}"
                     if remaining_ms <= 0:
                         return False
-                    time.sleep(min(retry_delay_ms, remaining_ms) / 1000.0)
+                    if _sleep_cancellable(min(other_slice_ms, remaining_ms) / 1000.0):
+                        self.last_connect_error = "connection cancelled"
+                        return False
+                    other_slice_ms = min(other_slice_ms * 2, other_cap_ms)
 
         self.last_connect_error = self.last_connect_error or "connection deadline elapsed"
         return False
@@ -546,7 +574,8 @@ class PipeClient:
             raise ValueError(f"Request too large: {len(req_json)} bytes (limit < {max_req} bytes)")
         return _PACK_U32(len(req_json)) + req_json
 
-    def _exchange_frame(self, frame, expected_id, deadline, *, max_response_bytes=None):
+    def _exchange_raw_frame(self, frame, deadline, *, max_response_bytes=None):
+        """Send a framed request and read the length-prefixed raw response payload bytes."""
         self._write(frame, deadline=deadline)
         resp_len = _UNPACK_U32(self._read(4, deadline=deadline))[0]
         if resp_len == 0:
@@ -554,9 +583,14 @@ class PipeClient:
         max_resp = MAX_RESPONSE_BYTES if max_response_bytes is None else max_response_bytes
         if resp_len > max_resp:
             raise ConnectionError(f"Response too large: {resp_len} bytes (limit {max_resp}). Ask for less data, e.g. a smaller 'max'/'count'/'size'.")
-        raw = self._read(resp_len, deadline=deadline)
+        return self._read(resp_len, deadline=deadline)
+
+    @staticmethod
+    def _decode_response_frame(raw, expected_id):
+        """Decode and validate a raw JSON-RPC response frame into (response_dict, has_error)."""
+        text = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
         try:
-            response = _DECODE_JSON(raw.decode("utf-8", errors="replace"))
+            response = _DECODE_JSON(text)
         except json.JSONDecodeError as exc:
             raise ConnectionError(f"Invalid JSON received from CE: {exc}") from exc
         if not isinstance(response, dict):
@@ -566,6 +600,36 @@ class PipeClient:
         if not ((type(resp_id) is int and resp_id == expected_id) or (has_error and resp_id is None)):
             raise ConnectionError(f"Mismatched response id from CE (expected {expected_id}, got {resp_id})")
         return response, has_error
+
+    @classmethod
+    def _extract_raw_result(cls, raw, expected_id):
+        """O(1) raw JSON 'result' slice extraction for canonical JSON-RPC 2.0 envelopes.
+
+        Returns (raw_result_str, None, False) on canonical fast-path hit, or falls back to
+        _DECODE_JSON for error envelopes, non-canonical key orders, or invalid frames,
+        returning (None, response_dict, has_error).
+        """
+        text = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
+        if type(expected_id) is int:
+            prefix = f'{{"jsonrpc":"2.0","id":{expected_id},"result":'
+            if text.startswith(prefix) and text.endswith("}") and ',"error":' not in text:
+                start = len(prefix)
+                end = len(text) - 1
+                if end > start:
+                    first, last = text[start], text[end - 1]
+                    if (
+                        (first == "{" and last == "}")
+                        or (first == "[" and last == "]")
+                        or (first == '"' and last == '"' and (end - start) >= 2)
+                        or text[start:end] in ("true", "false", "null")
+                    ):
+                        return text[start:end], None, False
+        response, has_error = cls._decode_response_frame(text, expected_id)
+        return None, response, has_error
+
+    def _exchange_frame(self, frame, expected_id, deadline, *, max_response_bytes=None):
+        raw = self._exchange_raw_frame(frame, deadline, max_response_bytes=max_response_bytes)
+        return self._decode_response_frame(raw, expected_id)
 
     def call(self, method, params=None, timeout_ms=None):
         deadline = time.monotonic() + (self.timeout_ms if timeout_ms is None else max(1, int(timeout_ms))) / 1000.0

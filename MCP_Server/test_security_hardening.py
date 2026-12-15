@@ -350,7 +350,15 @@ class MalformedRequestBoundsTests(unittest.TestCase):
                 server.set_breakpoint("0x401000", conditions=[{"kind": "register"}] * (server.MAX_BP_CONDITIONS + 1))
             send.assert_not_called()
 
-            server.set_breakpoint("0x401000", stack_depth=999999, max_triggers=999999, max_hits=999999)
+            with self.assertRaises(ValueError):
+                server.set_breakpoint("0x401000", stack_depth=999999)
+            with self.assertRaises(ValueError):
+                server.set_breakpoint("0x401000", max_triggers=999999)
+            with self.assertRaises(ValueError):
+                server.set_breakpoint("0x401000", max_hits=999999)
+            send.assert_not_called()
+
+            server.set_breakpoint("0x401000", stack_depth=server.MAX_BP_STACK_DEPTH, max_triggers=10000, max_hits=500)
             params = send.call_args.args[1]
             self.assertEqual(params["stack_depth"], server.MAX_BP_STACK_DEPTH)
             self.assertEqual(params["max_triggers"], 10000)

@@ -577,5 +577,165 @@ class FileAndSummaryTests(unittest.TestCase):
             self.assertEqual(decoded["result"]["pad"], "x" * 100000)
 
 
+class ImportAndBackoffTests(unittest.TestCase):
+    def test_missing_pywin32_raises_importerror_on_import_and_exits_2_as_cli(self):
+        import subprocess
+        script_dir = str(Path(check_pipe.__file__).resolve().parent)
+        # 1. Importing check_pipe without pywin32 must raise ImportError (not sys.exit(2))
+        import_code = (
+            "import builtins, sys\n"
+            "real_import = builtins.__import__\n"
+            "def blocked(name, *a, **kw):\n"
+            "    if name in ('win32file', 'win32pipe', 'win32api', 'win32con', 'win32event', 'pywintypes', 'winerror'):\n"
+            "        raise ImportError(f'blocked {name}')\n"
+            "    return real_import(name, *a, **kw)\n"
+            "builtins.__import__ = blocked\n"
+            f"sys.path.insert(0, {script_dir!r})\n"
+            "try:\n"
+            "    import check_pipe\n"
+            "except ImportError:\n"
+            "    sys.exit(0)\n"
+            "sys.exit(99)\n"
+        )
+        proc_imp = subprocess.run([sys.executable, "-c", import_code], capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc_imp.returncode, 0, proc_imp.stderr)
+
+        # 2. Running check_pipe.py as __main__ without pywin32 prints install hint and exits 2
+        cli_code = (
+            "import builtins, runpy, sys\n"
+            "real_import = builtins.__import__\n"
+            "def blocked(name, *a, **kw):\n"
+            "    if name in ('win32file', 'win32pipe', 'win32api', 'win32con', 'win32event', 'pywintypes', 'winerror'):\n"
+            "        raise ImportError(f'blocked {name}')\n"
+            "    return real_import(name, *a, **kw)\n"
+            "builtins.__import__ = blocked\n"
+            f"runpy.run_path({str(Path(check_pipe.__file__).resolve())!r}, run_name='__main__')\n"
+        )
+        proc_cli = subprocess.run([sys.executable, "-c", cli_code], capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc_cli.returncode, 2, (proc_cli.returncode, proc_cli.stdout, proc_cli.stderr))
+        self.assertIn("pywin32", proc_cli.stderr)
+
+    def test_connect_uses_capped_exponential_backoff_and_respects_cancel_event(self):
+        client = check_pipe.PipeClient(r"\\.\pipe\CE_BACKOFF_TEST", connect_wait_ms=2000)
+        now = 100.0
+        wait_slices = []
+        sleeps = []
+
+        busy = check_pipe.pywintypes.error(check_pipe.ERROR_PIPE_BUSY, "CreateFile", "busy")
+        missing = check_pipe.pywintypes.error(check_pipe.ERROR_FILE_NOT_FOUND, "CreateFile", "missing")
+        seq = [busy, busy, busy, busy, missing, missing, missing, missing, "OK_HANDLE"]
+        idx = [0]
+
+        def fake_cf(*_args):
+            item = seq[idx[0]]
+            idx[0] += 1
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        def fake_wnp(_name, ms):
+            nonlocal now
+            wait_slices.append(ms)
+            now += ms / 1000.0
+
+        def fake_sleep(sec):
+            nonlocal now
+            sleeps.append(round(sec * 1000))
+            now += sec
+
+        with patch.object(check_pipe.time, "monotonic", side_effect=lambda: now), \
+             patch.object(check_pipe.time, "sleep", side_effect=fake_sleep), \
+             patch.object(check_pipe.win32file, "CreateFile", side_effect=fake_cf), \
+             patch.object(check_pipe.win32pipe, "WaitNamedPipe", side_effect=fake_wnp), \
+             patch.object(client, "_verify_pipe_server_identity", return_value=True):
+            ok = client.connect(connect_wait_ms=2000)
+        self.assertTrue(ok)
+        self.assertEqual(wait_slices, [50, 100, 200, 200])
+        self.assertEqual(sleeps, [10, 20, 40, 50])
+        client.handle = None
+
+        # Pre-set cancel_event must abort immediately without sleeping
+        cancel = threading.Event()
+        cancel.set()
+        with patch.object(check_pipe.win32file, "CreateFile", side_effect=missing), \
+             patch.object(check_pipe.time, "sleep") as slp:
+            ok2 = client.connect(connect_wait_ms=2000, cancel_event=cancel)
+        self.assertFalse(ok2)
+        self.assertIn("cancelled", client.last_connect_error.lower())
+        slp.assert_not_called()
+
+    def test_extract_raw_result_canonical_fast_path_skips_json_decode(self):
+        cases = (
+            (1, b'{"jsonrpc":"2.0","id":1,"result":{"success":true,"data":"48 8B 05"}}', '{"success":true,"data":"48 8B 05"}'),
+            (2, b'{"jsonrpc":"2.0","id":2,"result":[1,2,3]}', "[1,2,3]"),
+            (3, b'{"jsonrpc":"2.0","id":3,"result":"hello"}', '"hello"'),
+            (4, b'{"jsonrpc":"2.0","id":4,"result":true}', "true"),
+            (5, b'{"jsonrpc":"2.0","id":5,"result":false}', "false"),
+            (6, b'{"jsonrpc":"2.0","id":6,"result":null}', "null"),
+        )
+        with patch.object(check_pipe, "_DECODE_JSON", side_effect=AssertionError("fast-path must not call _DECODE_JSON")):
+            for req_id, raw_frame, expected_slice in cases:
+                with self.subTest(req_id=req_id):
+                    raw_res, decoded, has_error = check_pipe.PipeClient._extract_raw_result(raw_frame, req_id)
+                    self.assertEqual(raw_res, expected_slice)
+                    self.assertIsNone(decoded)
+                    self.assertFalse(has_error)
+
+    def test_extract_raw_result_falls_back_for_errors_non_canonical_and_invalid_frames(self):
+        # 1. Error envelope with matching id
+        raw_res, decoded, has_error = check_pipe.PipeClient._extract_raw_result(
+            b'{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"Method not found"}}', 7
+        )
+        self.assertIsNone(raw_res)
+        self.assertTrue(has_error)
+        self.assertEqual(decoded["error"]["code"], -32601)
+
+        # 2. Error envelope with null id
+        raw_res, decoded, has_error = check_pipe.PipeClient._extract_raw_result(
+            b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}', 7
+        )
+        self.assertIsNone(raw_res)
+        self.assertTrue(has_error)
+        self.assertIsNone(decoded["id"])
+
+        # 3. Non-canonical key order
+        raw_res, decoded, has_error = check_pipe.PipeClient._extract_raw_result(
+            b'{"jsonrpc":"2.0","result":{"success":true},"id":8}', 8
+        )
+        self.assertIsNone(raw_res)
+        self.assertFalse(has_error)
+        self.assertEqual(decoded["result"], {"success": True})
+
+        # 4. Whitespace / pretty-printed envelope
+        raw_res, decoded, has_error = check_pipe.PipeClient._extract_raw_result(
+            b'{"jsonrpc": "2.0", "id": 9, "result": {"ok": true}}', 9
+        )
+        self.assertIsNone(raw_res)
+        self.assertFalse(has_error)
+        self.assertEqual(decoded["result"], {"ok": True})
+
+        # 5. Mismatched id raises ConnectionError
+        with self.assertRaisesRegex(ConnectionError, "Mismatched response id"):
+            check_pipe.PipeClient._extract_raw_result(b'{"jsonrpc":"2.0","id":99,"result":{"ok":true}}', 10)
+
+        # 6. Truncated / invalid JSON raises ConnectionError
+        for bad in (
+            b'{"jsonrpc":"2.0","id":11,"result":{"ok":true',
+            b'{"jsonrpc":"2.0","id":11,"result":bogus}',
+            b'not json at all',
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ConnectionError, "Invalid JSON"):
+                    check_pipe.PipeClient._extract_raw_result(bad, 11)
+
+        # 7. Dual result+error envelope must NOT take the raw fast-path
+        raw_res, decoded, has_error = check_pipe.PipeClient._extract_raw_result(
+            b'{"jsonrpc":"2.0","id":12,"result":{"ok":true},"error":{"code":-32000,"message":"boom"}}', 12
+        )
+        self.assertIsNone(raw_res)
+        self.assertTrue(has_error)
+        self.assertEqual(decoded["error"]["code"], -32000)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

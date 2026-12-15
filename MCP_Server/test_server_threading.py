@@ -593,24 +593,38 @@ class HardeningAndValidationTests(unittest.TestCase):
 
     def test_analysis_and_dbvm_parameter_clamping(self):
         with patch.object(server.ce_client, "send_command", return_value={"success": True}) as send:
-            server.get_scan_results(max=0)
+            for bad_call in (
+                lambda: server.get_scan_results(max=0),
+                lambda: server.get_scan_results(max=999_999),
+                lambda: server.find_function_boundaries("0x401000", max_search=-10),
+                lambda: server.find_function_boundaries("0x401000", max_search=9_999_999),
+                lambda: server.start_dbvm_watch("0x401000", max_entries=0),
+                lambda: server.start_dbvm_watch("0x401000", max_entries=999_999),
+                lambda: server.poll_dbvm_watch("0x401000", max_results=-5),
+                lambda: server.poll_dbvm_watch("0x401000", max_results=50_000),
+            ):
+                with self.assertRaises(ValueError):
+                    bad_call()
+            send.assert_not_called()
+
+            server.get_scan_results(max=1)
             self.assertEqual(send.call_args.args[1]["max"], 1)
-            server.get_scan_results(max=999_999)
+            server.get_scan_results(max=10000)
             self.assertEqual(send.call_args.args[1]["max"], 10000)
 
-            server.find_function_boundaries("0x401000", max_search=-10)
+            server.find_function_boundaries("0x401000", max_search=0)
             self.assertEqual(send.call_args.args[1]["max_search"], 0)
-            server.find_function_boundaries("0x401000", max_search=9_999_999)
+            server.find_function_boundaries("0x401000", max_search=1048576)
             self.assertEqual(send.call_args.args[1]["max_search"], 1048576)
 
-            server.start_dbvm_watch("0x401000", max_entries=0)
+            server.start_dbvm_watch("0x401000", max_entries=1)
             self.assertEqual(send.call_args.args[1]["max_entries"], 1)
-            server.start_dbvm_watch("0x401000", max_entries=999_999)
+            server.start_dbvm_watch("0x401000", max_entries=100000)
             self.assertEqual(send.call_args.args[1]["max_entries"], 100000)
 
-            server.poll_dbvm_watch("0x401000", max_results=-5)
+            server.poll_dbvm_watch("0x401000", max_results=1)
             self.assertEqual(send.call_args.args[1]["max_results"], 1)
-            server.poll_dbvm_watch("0x401000", max_results=50_000)
+            server.poll_dbvm_watch("0x401000", max_results=10000)
             self.assertEqual(send.call_args.args[1]["max_results"], 10000)
 
     def test_write_memory_validation(self):
@@ -700,9 +714,10 @@ class HardeningAndValidationTests(unittest.TestCase):
         client.handle = object()
         with patch.object(client, "_write"), \
              patch.object(client, "_read", side_effect=[len(null_error).to_bytes(4, "little"), null_error]):
-            res = client.send_command("ping", max_retries=1)
-        self.assertEqual(res["success"], False)
-        self.assertEqual(res["error_code"], -32700)
+            with self.assertRaises(server.CEBridgeError) as cm:
+                client.send_command("ping", max_retries=1)
+        self.assertEqual(cm.exception.error_code, -32700)
+        self.assertIn("Parse error", str(cm.exception))
 
     def test_send_command_attaches_auth_token_when_configured(self):
         client = server.CEBridgeClient()
@@ -741,10 +756,30 @@ class HardeningAndValidationTests(unittest.TestCase):
 
     def test_v11_7_parameter_clamping_and_validation(self):
         with patch.object(server.ce_client, "send_command", return_value={"success": True}) as send:
+            for bad_call in (
+                lambda: server.start_mem_scan(value="1", wait_ms=999999),
+                lambda: server.start_mem_scan(value="1", auto_init_limit=-5),
+                lambda: server.start_mem_scan(value="1", timeout_ms=999999),
+                lambda: server.poll_mem_scan(wait_ms=-10),
+                lambda: server.poll_mem_scan(auto_init_limit=99_999_999),
+                lambda: server.scan_objects(mode="chunked_table", chunks_address="0x32000000", count=20_000_000),
+                lambda: server.scan_objects(mode="table", table_address="0x10000", limit=99999),
+                lambda: server.scan_objects(mode="table", table_address="0x10000", time_budget_ms=50),
+                lambda: server.scan_objects(mode="table", table_address="0x10000", max_windows=999),
+                lambda: server.scan_objects(mode="table", table_address="0x10000", window_size=100),
+                lambda: server.get_scan_results(offset=-5),
+                lambda: server.get_scan_results(time_budget_ms=50),
+                lambda: server.next_scan(value=10, wait_ms=99999),
+                lambda: server.next_scan(value=10, timeout_ms=99999),
+            ):
+                with self.assertRaises(ValueError):
+                    bad_call()
+            send.assert_not_called()
+
             server.start_mem_scan(
                 value="0x140010000", type="qword", alignment=8,
-                only_one=True, mem_private=True, wait_ms=999999,
-                auto_init_limit=-5, timeout_ms=999999,
+                only_one=True, mem_private=True, wait_ms=10000,
+                auto_init_limit=0, timeout_ms=60000,
             )
             self.assertEqual(send.call_args.args[0], "start_mem_scan")
             p = send.call_args.args[1]
@@ -765,7 +800,7 @@ class HardeningAndValidationTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         server.scan_objects(mode="memory", alignment=bad_align)
 
-            server.poll_mem_scan(wait_ms=-10, force_initialize=True, auto_init_limit=99_999_999)
+            server.poll_mem_scan(wait_ms=0, force_initialize=True, auto_init_limit=5000000)
             self.assertEqual(send.call_args.args[0], "poll_mem_scan")
             self.assertEqual(send.call_args.args[1], {
                 "wait_ms": 0, "force_initialize": True, "auto_init_limit": 5000000,
@@ -776,9 +811,9 @@ class HardeningAndValidationTests(unittest.TestCase):
             self.assertEqual(send.call_args.kwargs["max_retries"], 1)
 
             server.scan_objects(
-                mode="chunked_table", chunks_address="0x32000000", count=20_000_000,
-                limit=99999, max_entries=99_999_999, time_budget_ms=50,
-                max_windows=999, window_size=100,
+                mode="chunked_table", chunks_address="0x32000000", count=10_000_000,
+                limit=2000, max_entries=5_000_000, time_budget_ms=100,
+                max_windows=256, window_size=4096,
             )
             self.assertEqual(send.call_args.args[0], "scan_objects")
             sp = send.call_args.args[1]
@@ -803,7 +838,7 @@ class HardeningAndValidationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server.scan_objects(mode="table", pointer_offset=True)
 
-            server.get_scan_results(max=50, offset=-5, force_initialize=True, auto_init_limit=100, time_budget_ms=50)
+            server.get_scan_results(max=50, offset=0, force_initialize=True, auto_init_limit=100, time_budget_ms=100)
             gp = send.call_args.args[1]
             self.assertEqual(gp["offset"], 0)
             self.assertTrue(gp["force_initialize"])
@@ -817,7 +852,7 @@ class HardeningAndValidationTests(unittest.TestCase):
 
             server.next_scan(scan_type="changed")
             self.assertNotIn("value", send.call_args.args[1])
-            server.next_scan(value=10, value2=20, scan_type="between", hex=True, wait_ms=99999, timeout_ms=99999)
+            server.next_scan(value=10, value2=20, scan_type="between", hex=True, wait_ms=10000, timeout_ms=60000)
             np = send.call_args.args[1]
             self.assertEqual((np["value"], np["value2"], np["hex"], np["wait_ms"]), (10, 20, True, 10000))
             self.assertEqual(send.call_args.kwargs["timeout_ms"], 60000)
@@ -833,6 +868,305 @@ class HardeningAndValidationTests(unittest.TestCase):
             server.evaluate_lua("return 1", time_budget_ms=0)
             self.assertEqual(send.call_args.args[1]["time_budget_ms"], 0)
             self.assertIsNone(send.call_args.kwargs["timeout_ms"])
+
+
+class ComplianceAndTransportTests(unittest.TestCase):
+    def test_all_52_tools_have_complete_schemas(self):
+        tools = asyncio.run(server.mcp.list_tools())
+        self.assertEqual(len(tools), 52)
+        by_name = {t.name: t.inputSchema for t in tools}
+
+        for t in tools:
+            props = t.inputSchema.get("properties", {})
+            for pname, pschema in props.items():
+                self.assertTrue(
+                    isinstance(pschema.get("description"), str) and pschema["description"].strip(),
+                    f"{t.name}.{pname} is missing a description",
+                )
+
+        # Verify all 12 enum parameters expose enum constraints
+        expected_enums = [
+            ("read_integer", "type"),
+            ("write_integer", "type"),
+            ("start_dbvm_watch", "mode"),
+            ("scan_all", "type"),
+            ("next_scan", "scan_type"),
+            ("start_mem_scan", "type"),
+            ("start_mem_scan", "scan_option"),
+            ("start_mem_scan", "alignment"),
+            ("scan_objects", "mode"),
+            ("scan_objects", "alignment"),
+            ("aob_scan", "alignment"),
+            ("set_data_breakpoint", "access_type"),
+        ]
+        for tname, pname in expected_enums:
+            ps = by_name[tname]["properties"][pname]
+            has_enum = "enum" in ps or any("enum" in c for c in ps.get("anyOf", []))
+            self.assertTrue(has_enum, f"{tname}.{pname} missing enum in schema: {ps}")
+
+        # Verify all 4 structured list[dict] parameters expose $ref item schemas and maxItems
+        for tname, pname in (
+            ("scan_objects", "filters"),
+            ("scan_objects", "extract"),
+            ("set_breakpoint", "conditions"),
+            ("set_data_breakpoint", "conditions"),
+        ):
+            ps = by_name[tname]["properties"][pname]
+            arr = ps if ps.get("type") == "array" else next(c for c in ps.get("anyOf", []) if c.get("type") == "array")
+            self.assertIn("$ref", arr.get("items", {}), f"{tname}.{pname} missing $ref item schema")
+            self.assertEqual(arr.get("maxItems"), 32, f"{tname}.{pname} missing maxItems=32")
+            self.assertTrue(by_name[tname].get("$defs"), f"{tname} missing $defs")
+
+    def test_mcp_error_propagation_and_bounds_rejection(self):
+        # 1. Lua {success: false} payload raises CEBridgeError in format_result & tool calls
+        with patch.object(server.ce_client, "send_command", return_value={"success": False, "error": "No process attached"}):
+            with self.assertRaises(server.CEBridgeError) as cm:
+                server.get_process_info()
+            self.assertIn("No process attached", str(cm.exception))
+
+        # 2. FastMCP call_tool surfaces CEBridgeError / ValueError as ToolError (isError=True over wire)
+        with patch.object(server.ce_client, "send_command", return_value={"success": False, "error": "Invalid address"}):
+            with self.assertRaises(Exception) as cm:
+                asyncio.run(server.mcp.call_tool("read_memory", {"address": "0x0", "size": 16}))
+            self.assertIn("Invalid address", str(cm.exception))
+
+        # 3. auto_assemble with empty script and disable=False raises ValueError without pipe call
+        with patch.object(server.ce_client, "send_command") as send:
+            with self.assertRaises(ValueError):
+                server.auto_assemble(script="", disable=False)
+            with self.assertRaises(Exception):
+                asyncio.run(server.mcp.call_tool("read_memory", {"address": "0x401000", "size": -999}))
+            send.assert_not_called()
+
+    def test_async_fifo_queue_serializes_without_blocking_worker_threads(self):
+        order = []
+        active = 0
+        max_active = 0
+        active_lock = threading.Lock()
+
+        def fake_send(method, params=None, **kwargs):
+            nonlocal active, max_active
+            with active_lock:
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                order.append(("start", params["address"]))
+                time.sleep(0.03)
+                order.append(("end", params["address"]))
+                return {"success": True, "address": params["address"]}
+            finally:
+                with active_lock:
+                    active -= 1
+
+        async def run_concurrent():
+            t1 = asyncio.create_task(server.mcp.call_tool("read_memory", {"address": "0x1", "size": 4}))
+            await asyncio.sleep(0.005)
+            t2 = asyncio.create_task(server.mcp.call_tool("read_memory", {"address": "0x2", "size": 4}))
+            await asyncio.sleep(0.005)
+            t3 = asyncio.create_task(server.mcp.call_tool("read_memory", {"address": "0x3", "size": 4}))
+            return await asyncio.gather(t1, t2, t3)
+
+        with patch.object(server.ce_client, "send_command", side_effect=fake_send):
+            asyncio.run(run_concurrent())
+
+        self.assertEqual(max_active, 1)
+        self.assertEqual(
+            order,
+            [("start", "0x1"), ("end", "0x1"), ("start", "0x2"), ("end", "0x2"), ("start", "0x3"), ("end", "0x3")],
+        )
+
+    def test_async_fifo_queue_enforces_lock_timeout_while_waiting(self):
+        gate = server._AsyncFifoGate()
+
+        async def run_timeout():
+            await gate.acquire(1.0)
+            try:
+                with self.assertRaisesRegex(ConnectionError, "busy"):
+                    await gate.acquire(0.03)
+            finally:
+                gate.release()
+
+        asyncio.run(run_timeout())
+
+    def test_idle_disconnect_default_and_payload_cap_forwarding(self):
+        self.assertEqual(server.CE_IDLE_DISCONNECT_MS, 30000)
+        self.assertLess(server.CE_IDLE_DISCONNECT_MS, 60000)
+
+        with patch.object(server.ce_client, "send_command", return_value={"success": True}) as send:
+            st = json.loads(server.status())
+            self.assertEqual(st["mcp_client"]["idle_disconnect_ms"], server.CE_IDLE_DISCONNECT_MS)
+
+            server.read_memory("0x401000", 16)
+            self.assertEqual(send.call_args.args, ("read_memory", {"address": "0x401000", "size": 16, "include_bytes": False}))
+
+            server.read_memory("0x401000", 16, include_bytes=True)
+            self.assertEqual(send.call_args.args, ("read_memory", {"address": "0x401000", "size": 16, "include_bytes": True}))
+
+            server.enum_modules(max=25, offset=10)
+            self.assertEqual(send.call_args.args, ("enum_modules", {"max": 25, "offset": 10}))
+
+            server.get_thread_list(max=15, offset=5)
+            self.assertEqual(send.call_args.args, ("get_thread_list", {"max": 15, "offset": 5}))
+
+            server.dissect_structure("0x1000", size=256, max_elements=20, offset=2)
+            self.assertEqual(send.call_args.args[1]["max_elements"], 20)
+            self.assertEqual(send.call_args.args[1]["offset"], 2)
+
+            server.get_breakpoint_hits(id="bp1", max_hits=10, offset=3)
+            self.assertEqual(send.call_args.args[1]["max_hits"], 10)
+            self.assertEqual(send.call_args.args[1]["offset"], 3)
+
+            server.stop_dbvm_watch("0x401000", max_results=50)
+            self.assertEqual(send.call_args.args[1]["max_results"], 50)
+
+            server.evaluate_lua("return 'hi'", max_result_bytes=1024)
+            self.assertEqual(send.call_args.args[1]["max_result_bytes"], 1024)
+
+            server.generate_signature("0x401000", max_bytes=32, time_budget_ms=2000, use_native=True)
+            self.assertEqual(
+                send.call_args.args[1],
+                {"address": "0x401000", "min_bytes": 8, "max_bytes": 32, "time_budget_ms": 2000, "use_native": True},
+            )
+
+    def test_send_command_raw_pass_through_and_lock_released_before_decode(self):
+        client = server.CEBridgeClient()
+        client.handle = object()
+        lock_free_during_decode = []
+        raw_frame = b'{"jsonrpc":"2.0","id":1,"result":{"success":true,"data":"AA BB"}}'
+
+        # 1. raw=True skips _DECODE_JSON on canonical envelope and returns exact raw slice
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "_exchange_raw_frame", return_value=raw_frame), \
+             patch.object(server._pipe, "_DECODE_JSON", side_effect=AssertionError("must not decode canonical raw")):
+            res_raw = client.send_command("read_memory", {"address": "0x401000"}, max_retries=1, raw=True)
+        self.assertEqual(res_raw, '{"success":true,"data":"AA BB"}')
+
+        # 2. raw=False releases client._lock BEFORE _decode_response_frame runs
+        client._next_request_id = 0
+        orig_decode = client._decode_response_frame
+
+        def spy_decode(raw_bytes, expected_id):
+            acquired = client._lock.acquire(blocking=False)
+            lock_free_during_decode.append(acquired)
+            if acquired:
+                client._lock.release()
+            return orig_decode(raw_bytes, expected_id)
+
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "_exchange_raw_frame", return_value=raw_frame), \
+             patch.object(client, "_decode_response_frame", side_effect=spy_decode):
+            res_dict = client.send_command("status", max_retries=1, raw=False)
+        self.assertEqual(res_dict, {"success": True, "data": "AA BB"})
+        self.assertEqual(lock_free_during_decode, [True])
+
+        # 3. raw=True still raises CEBridgeError on JSON-RPC error envelope
+        client._next_request_id = 0
+        err_frame = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}'
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "_exchange_raw_frame", return_value=err_frame):
+            with self.assertRaises(server.CEBridgeError) as cm:
+                client.send_command("unknown", max_retries=1, raw=True)
+        self.assertEqual(cm.exception.error_code, -32601)
+
+    def test_forwarding_tools_use_raw_true_and_metadata_tools_keep_raw_false(self):
+        # Forwarding tools pass raw=True
+        with patch.object(server.ce_client, "send_command", return_value='{"success":true}') as send:
+            server.read_memory("0x401000", 16)
+            self.assertTrue(send.call_args.kwargs.get("raw"))
+            server.ping()
+            self.assertTrue(send.call_args.kwargs.get("raw"))
+            server.evaluate_lua("return 1")
+            self.assertTrue(send.call_args.kwargs.get("raw"))
+            server.auto_assemble("nop")
+            self.assertTrue(send.call_args.kwargs.get("raw"))
+            server.stop_dbvm_watch("0x401000")
+            self.assertTrue(send.call_args.kwargs.get("raw"))
+            server.scan_objects(mode="addresses", addresses=["0x401000"])
+            self.assertTrue(send.call_args.kwargs.get("raw"))
+
+        # status, evaluate_lua_file, auto_assemble_file keep raw=False
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = Path(tmpdir) / "s.lua"
+            script.write_text("return 1", encoding="utf-8")
+            with patch.dict(os.environ, {"CE_MCP_ALLOWED_FILE_ROOTS": tmpdir}, clear=False), \
+                 patch.object(server.ce_client, "send_command", return_value={"success": True}) as send:
+                st = json.loads(server.status())
+                self.assertFalse(send.call_args.kwargs.get("raw", False))
+                self.assertIn("mcp_client", st)
+
+                ev = json.loads(server.evaluate_lua_file(str(script)))
+                self.assertFalse(send.call_args.kwargs.get("raw", False))
+                self.assertIn("source_file", ev)
+
+                aa = json.loads(server.auto_assemble_file(str(script)))
+                self.assertFalse(send.call_args.kwargs.get("raw", False))
+                self.assertIn("source_file", aa)
+
+        # format_result still raises CEBridgeError on raw Lua {"success":false} strings,
+        # without false-positiving when '"success":false' appears inside a nested string value
+        with self.assertRaises(server.CEBridgeError) as cm:
+            server.format_result('{"success":false,"error":"Invalid address"}')
+        self.assertIn("Invalid address", str(cm.exception))
+
+        benign_raw = '{"success":true,"value":"literal \\"success\\":false inside text"}'
+        self.assertEqual(server.format_result(benign_raw), benign_raw)
+
+    def test_send_command_retries_replay_safe_on_decode_error_and_fails_fast_on_non_replay_safe(self):
+        client = server.CEBridgeClient()
+        frames = iter([
+            b'{"jsonrpc":"2.0","id":999,"result":{"stale":true}}',
+            b'{"jsonrpc":"2.0","id":2,"result":{"success":true,"ok":1}}',
+        ])
+        reconnects = []
+
+        def fake_connect(*, deadline=None, cancel_event=None):
+            reconnects.append(deadline)
+            client.handle = object()
+            return True
+
+        client.handle = object()
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "connect", side_effect=fake_connect), \
+             patch.object(client, "close", side_effect=lambda: setattr(client, "handle", None)), \
+             patch.object(client, "_exchange_raw_frame", side_effect=lambda *_a, **_kw: next(frames)):
+            res = client.send_command("ping", max_retries=2, raw=True)
+        self.assertEqual(res, '{"success":true,"ok":1}')
+        self.assertEqual(len(reconnects), 1)
+
+        # Non-replay-safe command must NOT retry after decode/id-mismatch ConnectionError
+        client2 = server.CEBridgeClient()
+        client2.handle = object()
+        exchanges = []
+
+        def bad_frame(*_a, **_kw):
+            exchanges.append(1)
+            return b'{"jsonrpc":"2.0","id":999,"result":{"stale":true}}'
+
+        with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client2, "close", side_effect=lambda: setattr(client2, "handle", None)), \
+             patch.object(client2, "_exchange_raw_frame", side_effect=bad_frame):
+            with self.assertRaisesRegex(ConnectionError, "may have reached CE"):
+                client2.send_command("write_integer", {"address": "0x1000", "value": 1}, max_retries=2, raw=True)
+        self.assertEqual(len(exchanges), 1)
+
+    def test_scan_objects_filter_accepts_hex_string_range_bounds_via_fastmcp(self):
+        with patch.object(server.ce_client, "send_command", return_value='{"success":true,"matches":[]}') as send:
+            asyncio.run(
+                server.mcp.call_tool(
+                    "scan_objects",
+                    {
+                        "mode": "addresses",
+                        "addresses": ["0x140001000"],
+                        "filters": [
+                            {"offset": 8, "type": "pointer", "op": "between", "value": "0x10000000", "value2": "0x7FFFFFFF0000"},
+                            {"offset": 16, "type": "qword", "op": "between", "min": "0x100", "max": "0x200"},
+                        ],
+                    },
+                )
+            )
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[1]["filters"][0]["value2"], "0x7FFFFFFF0000")
+        self.assertEqual(send.call_args.args[1]["filters"][1]["max"], "0x200")
 
 
 if __name__ == "__main__":
