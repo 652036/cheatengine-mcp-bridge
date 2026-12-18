@@ -2538,7 +2538,11 @@ do
         for i = 1, #ids do local ok, err = bpUtil.clearById(ids[i], true); if ok then count = count + 1 else failures[#failures + 1] = { id = ids[i], error = err or "remove failed" } end end
         serverState.breakpoint_results = {}
         for id in pairs(serverState.breakpoint_hits) do if not serverState.breakpoints[id] then serverState.breakpoint_hits[id] = nil end end
-        return { success = #failures == 0, removed = count, failures = failures, remaining_active = #failures }
+        local resp = { success = #failures == 0, removed = count, failures = failures, remaining_active = #failures }
+        if #failures > 0 then
+            resp.error = sformat("Failed to clear %d of %d %s", #failures, #ids, #ids == 1 and "breakpoint" or "breakpoints")
+        end
+        return resp
     end
 end
 
@@ -3686,11 +3690,16 @@ end
 
 function commandHandlers.cleanup(params)
     local c = cleanupZombieState()
-    return {
-        success = #c.breakpoint_errors == 0, removed_breakpoints = c.breakpoints, breakpoint_cleanup_errors = c.breakpoint_errors,
-        remaining_active_breakpoints = #c.breakpoint_errors, stopped_dbvm_watches = c.dbvm_watches, released_scan_objects = c.scans,
+    local failedBps = #c.breakpoint_errors
+    local resp = {
+        success = failedBps == 0, removed_breakpoints = c.breakpoints, breakpoint_cleanup_errors = c.breakpoint_errors,
+        remaining_active_breakpoints = failedBps, stopped_dbvm_watches = c.dbvm_watches, released_scan_objects = c.scans,
         note = "AutoAssembler scripts are left untouched; disable them explicitly with auto_assemble(disable=true)",
     }
+    if failedBps > 0 then
+        resp.error = sformat("Cleanup failed to clear %d %s", failedBps, failedBps == 1 and "breakpoint" or "breakpoints")
+    end
+    return resp
 end
 
 function commandHandlers.dissect_structure(params)
