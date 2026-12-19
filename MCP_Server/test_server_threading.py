@@ -922,13 +922,39 @@ class ComplianceAndTransportTests(unittest.TestCase):
         with patch.object(server.ce_client, "send_command", return_value={"success": False, "error": "No process attached"}):
             with self.assertRaises(server.CEBridgeError) as cm:
                 server.get_process_info()
-            self.assertIn("No process attached", str(cm.exception))
+            self.assertEqual(str(cm.exception), "No process attached")
+            self.assertNotIn("{}", str(cm.exception))
 
         # 2. FastMCP call_tool surfaces CEBridgeError / ValueError as ToolError (isError=True over wire)
         with patch.object(server.ce_client, "send_command", return_value={"success": False, "error": "Invalid address"}):
             with self.assertRaises(Exception) as cm:
                 asyncio.run(server.mcp.call_tool("read_memory", {"address": "0x0", "size": 16}))
             self.assertIn("Invalid address", str(cm.exception))
+            self.assertNotIn("{}", str(cm.exception))
+
+        # 2b. FastMCP call_tool preserves structured Lua recovery fields and JSON-RPC error codes
+        ptr_err = {
+            "success": False,
+            "error": "Failed to read pointer",
+            "failed_at_address": "0x1000",
+            "partial_chain": ["0x400000", "0x1000"],
+        }
+        with patch.object(server.ce_client, "send_command", return_value=ptr_err):
+            with self.assertRaises(Exception) as cm:
+                asyncio.run(server.mcp.call_tool("read_pointer", {"address": "0x400000", "offsets": [0x10, 0x20]}))
+            err_text = str(cm.exception)
+            self.assertIn("Failed to read pointer", err_text)
+            self.assertIn('"failed_at_address":"0x1000"', err_text)
+            self.assertIn('"partial_chain":["0x400000","0x1000"]', err_text)
+
+        rpc_exc = server.CEBridgeError("Unauthorized", error_code=-32001, error_data={"reason": "bad_token"})
+        with patch.object(server.ce_client, "send_command", side_effect=rpc_exc):
+            with self.assertRaises(Exception) as cm:
+                asyncio.run(server.mcp.call_tool("ping", {}))
+            err_text = str(cm.exception)
+            self.assertIn("Unauthorized", err_text)
+            self.assertIn("-32001", err_text)
+            self.assertIn('"reason":"bad_token"', err_text)
 
         # 3. auto_assemble with empty script and disable=False raises ValueError without pipe call
         with patch.object(server.ce_client, "send_command") as send:
@@ -937,6 +963,74 @@ class ComplianceAndTransportTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 asyncio.run(server.mcp.call_tool("read_memory", {"address": "0x401000", "size": -999}))
             send.assert_not_called()
+
+    def test_ce_bridge_error_str_formats_codes_recovery_fields_truncation_and_fallback(self):
+        # Simple error with only redundant keys must not append '{}'
+        simple = server.CEBridgeError("No process attached", error_data={"success": False, "error": "No process attached"})
+        self.assertEqual(str(simple), "No process attached")
+        self.assertEqual(simple.error_data, {"success": False, "error": "No process attached"})
+
+        # Error with message + error_code and no extra fields appends code only
+        coded_only = server.CEBridgeError(
+            "Method not found",
+            error_code=-32601,
+            error_data={"success": False, "message": "Method not found", "error_code": -32601},
+        )
+        self.assertEqual(str(coded_only), "Method not found (code -32601)")
+        self.assertEqual(coded_only.error_code, -32601)
+
+        # Zero error_code is preserved (falsy but not None)
+        zero_code = server.CEBridgeError("Custom zero", error_code=0)
+        self.assertEqual(str(zero_code), "Custom zero (code 0)")
+
+        # Lua recovery fields via format_result (dict and raw JSON string) omit redundant keys in str()
+        for payload in (
+            {
+                "success": False,
+                "error": "Unknown script ID",
+                "known_ids": ["aa_1", "aa_2"],
+            },
+            '{"success":false,"error":"Unknown script ID","known_ids":["aa_1","aa_2"]}',
+        ):
+            with self.assertRaises(server.CEBridgeError) as cm:
+                server.format_result(payload)
+            rendered = str(cm.exception)
+            self.assertEqual(rendered, 'Unknown script ID | {"known_ids":["aa_1","aa_2"]}')
+            self.assertEqual(cm.exception.error_data["known_ids"], ["aa_1", "aa_2"])
+            self.assertIs(cm.exception.error_data["success"], False)
+
+        # Non-dict error_data (e.g., JSON-RPC list/string data) is preserved
+        list_err = server.CEBridgeError("Invalid params", error_code=-32602, error_data=["size", "address"])
+        self.assertEqual(str(list_err), 'Invalid params (code -32602) | ["size","address"]')
+
+        # Oversized error_data is truncated cleanly with suffix and bounded length
+        big_chain = [f"0x{0x100000 + i:06X}" for i in range(1000)]
+        big_err = server.CEBridgeError(
+            "Failed to read pointer",
+            error_data={"success": False, "error": "Failed to read pointer", "partial_chain": big_chain},
+        )
+        rendered_big = str(big_err)
+        self.assertTrue(rendered_big.startswith("Failed to read pointer | "))
+        self.assertTrue(rendered_big.endswith(server.CEBridgeError._TRUNCATION_SUFFIX))
+        payload_part = rendered_big.split(" | ", 1)[1]
+        self.assertLessEqual(len(payload_part), server.CEBridgeError.MAX_ERROR_DATA_CHARS)
+
+        # Non-JSON-serializable error_data falls back to repr() without crashing
+        class Unserializable:
+            def __repr__(self):
+                return "<UnserializableObj>"
+
+        fallback_err = server.CEBridgeError("Bridge failure", error_data={"obj": Unserializable()})
+        rendered_fallback = str(fallback_err)
+        self.assertIn("Bridge failure | ", rendered_fallback)
+        self.assertIn("<UnserializableObj>", rendered_fallback)
+
+        # Circular reference also falls back cleanly to repr()
+        circ: dict = {"label": "loop"}
+        circ["self"] = circ
+        circ_err = server.CEBridgeError("Circular error", error_data=circ)
+        self.assertIn("Circular error | ", str(circ_err))
+        self.assertIn("{...}", str(circ_err))
 
     def test_async_fifo_queue_serializes_without_blocking_worker_threads(self):
         order = []
@@ -1059,14 +1153,17 @@ class ComplianceAndTransportTests(unittest.TestCase):
         self.assertEqual(res_dict, {"success": True, "data": "AA BB"})
         self.assertEqual(lock_free_during_decode, [True])
 
-        # 3. raw=True still raises CEBridgeError on JSON-RPC error envelope
+        # 3. raw=True still raises CEBridgeError on JSON-RPC error envelope and includes code/data in str()
         client._next_request_id = 0
-        err_frame = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}'
+        err_frame = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found","data":{"method":"unknown"}}}'
         with patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
              patch.object(client, "_exchange_raw_frame", return_value=err_frame):
             with self.assertRaises(server.CEBridgeError) as cm:
                 client.send_command("unknown", max_retries=1, raw=True)
         self.assertEqual(cm.exception.error_code, -32601)
+        self.assertEqual(cm.exception.error_data, {"method": "unknown"})
+        self.assertIn("-32601", str(cm.exception))
+        self.assertIn('"method":"unknown"', str(cm.exception))
 
     def test_forwarding_tools_use_raw_true_and_metadata_tools_keep_raw_false(self):
         # Forwarding tools pass raw=True
@@ -1106,7 +1203,11 @@ class ComplianceAndTransportTests(unittest.TestCase):
         # without false-positiving when '"success":false' appears inside a nested string value
         with self.assertRaises(server.CEBridgeError) as cm:
             server.format_result('{"success":false,"error":"Invalid address"}')
-        self.assertIn("Invalid address", str(cm.exception))
+        self.assertEqual(str(cm.exception), "Invalid address")
+
+        with self.assertRaises(server.CEBridgeError) as cm:
+            server.format_result('{"success":false,"error":"Pattern too broad","hint":"Add more fixed bytes","fixed_bytes":1}')
+        self.assertEqual(str(cm.exception), 'Pattern too broad | {"hint":"Add more fixed bytes","fixed_bytes":1}')
 
         benign_raw = '{"success":true,"value":"literal \\"success\\":false inside text"}'
         self.assertEqual(server.format_result(benign_raw), benign_raw)

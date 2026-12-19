@@ -119,10 +119,43 @@ ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY = _pipe.ERROR_FILE_NOT_FOUND, _pipe.ERROR_
 class CEBridgeError(RuntimeError):
     """Error returned by the Cheat Engine bridge (JSON-RPC error or tool failure)."""
 
+    _REDUNDANT_ERROR_KEYS = frozenset(("success", "error", "message", "error_code"))
+    MAX_ERROR_DATA_CHARS = 2048
+    _TRUNCATION_SUFFIX = "...(truncated)"
+
     def __init__(self, message: str, *, error_code: Any = None, error_data: Any = None):
         super().__init__(message)
         self.error_code = error_code
         self.error_data = error_data
+
+    def __str__(self) -> str:
+        msg = super().__str__()
+        if self.error_code is not None and self.error_code != "":
+            msg = f"{msg} (code {self.error_code})" if msg else f"(code {self.error_code})"
+
+        data = self.error_data
+        if data is None:
+            return msg
+
+        if isinstance(data, dict):
+            payload: Any = {k: v for k, v in data.items() if k not in self._REDUNDANT_ERROR_KEYS}
+            if not payload:
+                return msg
+        else:
+            payload = data
+
+        try:
+            serialized = _ENCODE_JSON(payload)
+        except Exception:
+            serialized = repr(payload)
+
+        max_chars = self.MAX_ERROR_DATA_CHARS
+        if len(serialized) > max_chars:
+            suffix = self._TRUNCATION_SUFFIX
+            keep = max(0, max_chars - len(suffix))
+            serialized = serialized[:keep] + suffix
+
+        return f"{msg} | {serialized}" if msg else serialized
 
 
 def debug_log(msg):
