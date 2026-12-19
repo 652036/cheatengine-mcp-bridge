@@ -138,21 +138,25 @@ python MCP_Server/check_pipe.py --call read_integer --params "{\"address\":\"gam
 ### Lua-Side Overrides (Set in CE Console Before Executing Script)
 
 ```lua
-CE_MCP_PIPE_NAME = "CE_MCP_Bridge_alt"       -- pair with --pipe CE_MCP_Bridge_alt (must match [A-Za-z0-9._-])
-CE_MCP_IDLE_KICK_MS = 60000                  -- kick silent client after 60s (0 disables)
-CE_MCP_MAX_REQUEST_BYTES = 33554432          -- max incoming JSON-RPC frame size (64 KB..100 MB)
+CE_MCP_PIPE_NAME = "CE_MCP_Bridge_alt"       -- pair with --pipe CE_MCP_Bridge_alt (must match [A-Za-z0-9._-]); randomize per session on shared hosts
+CE_MCP_IDLE_KICK_MS = 60000                  -- kick silent authenticated client after 60s (0 disables)
+CE_MCP_PRE_AUTH_KICK_MS = 2500               -- kick silent unauthenticated client after 2.5s (clamped 500..IDLE_KICK_MS)
+CE_MCP_MAX_REQUEST_BYTES = 33554432          -- max incoming authenticated JSON-RPC frame size (64 KB..100 MB)
+CE_MCP_PRE_AUTH_MAX_REQUEST_BYTES = 65536    -- max incoming unauthenticated JSON-RPC frame size (4 KB..MAX_REQUEST_BYTES)
+CE_MCP_MAX_JSON_NODES = 80000                -- max total JSON values decoded per request (1024..2000000)
 CE_MCP_AUTH_TOKEN = "replace-with-a-secret"  -- require matching auth_token on every request
 ```
 
 ### Security & Local Pipe Trust Boundary
 
-Cheat Engine's built-in `createPipe()` uses a default Windows pipe security descriptor. The bridge requires authentication before dispatch. Authenticated callers have the Lua and debugger permissions of the Cheat Engine process.
+Cheat Engine's built-in `createPipe()` uses a default Windows pipe security descriptor (without exposing a native Win32 handle for custom owner-only DACLs or `PIPE_REJECT_REMOTE_CLIENTS` across CE versions). The bridge requires authentication before dispatch. Authenticated callers have the Lua and debugger permissions of the Cheat Engine process.
 
-- Configure `CE_MCP_AUTH_TOKEN` for Cheat Engine and your MCP client before updating. The Lua bridge requires a non-empty token before startup. Requests missing the matching token receive JSON-RPC error `-32001`, and the worker disconnects those clients. Use `CE_MCP_AUTH_TOKEN`, `--auth-token-file` (restricted to your account), or `--auth-token-stdin` with `check_pipe.py` to keep the secret out of process arguments.
+- Configure `CE_MCP_AUTH_TOKEN` for Cheat Engine and your MCP client before updating. The Lua bridge requires a non-empty token before startup. Unauthenticated connections are capped at `CE_MCP_PRE_AUTH_MAX_REQUEST_BYTES` (default 64 KB), validated on the pipe worker thread before marshaling to CE's main GUI thread, and disconnected with JSON-RPC error `-32001` if the token is missing or invalid. Repeated unauthenticated or silent pre-auth disconnects trigger bounded progressive backoff (100 ms doubling up to 2,000 ms) with rate-limited warnings, and silent unauthenticated peers are disconnected within `CE_MCP_PRE_AUTH_KICK_MS` (default 2,500 ms, even if `CE_MCP_IDLE_KICK_MS = 0`). Use `CE_MCP_AUTH_TOKEN`, `--auth-token-file` (restricted to your account), or `--auth-token-stdin` with `check_pipe.py` to keep the secret out of process arguments.
+- On shared hosts, also set a per-session randomized `CE_MCP_PIPE_NAME` alongside `CE_MCP_AUTH_TOKEN` (and pass the matching name via `CE_MCP_PIPE_NAME` or `--pipe`) as defense in depth against local pipe-squatting or unauthenticated connection holds.
 - The Python clients open the pipe with `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` to protect the client's Windows token. Before sending any request or secret, they verify that the pipe server runs under the same Windows account and matches `CE_MCP_EXPECTED_SERVER_PID` if configured. For an intentional cross-account setup, set both `CE_MCP_ALLOW_CROSS_USER_PIPE=1` and the expected Cheat Engine PID.
 - **Pipe name validation**: Pipe names are strictly validated at the boundary (`[A-Za-z0-9._-]`, 1–247 chars, no `..`, slashes, or remote UNC hosts) on both Python and Lua sides.
 - Set `CE_MCP_ALLOWED_FILE_ROOTS` to one or more local directories separated by `;` for `evaluate_lua_file` and `auto_assemble_file`. Both apply the directory policy to the Windows file handle before reading bytes. The policy rejects network locations, device paths, and alternate data streams. Choose directories controlled by the bridge operator.
-- JSON nesting permits up to 64 levels, request frames default to 32 MB (`CE_MCP_MAX_REQUEST_BYTES`), pointer chains and breakpoint stack capture permit up to 64 entries, and `write_string` permits up to 65,536 bytes. Breakpoint conditions and scan filter/extract lists permit up to 32 entries each. Breakpoint membership tests permit up to 256 values, and scan membership tests and vtable lists permit up to 4,096 values each.
+- JSON nesting permits up to 64 levels and up to 80,000 decoded JSON nodes per request (`CE_MCP_MAX_JSON_NODES`), authenticated request frames default to 32 MB (`CE_MCP_MAX_REQUEST_BYTES`), pre-auth frames default to 64 KB (`CE_MCP_PRE_AUTH_MAX_REQUEST_BYTES`), pointer chains and breakpoint stack capture permit up to 64 entries, and `write_string` permits up to 65,536 bytes. Breakpoint conditions and scan filter/extract lists permit up to 32 entries each. Breakpoint membership tests permit up to 256 values, and scan membership tests and vtable lists permit up to 4,096 values each.
 
 ---
 

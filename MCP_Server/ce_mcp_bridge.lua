@@ -29,7 +29,9 @@ local MAX_POINTER_CHAIN_DEPTH = 64
 local MAX_WRITE_STRING_BYTES = 65536
 local MAX_CONSECUTIVE_BAD_REQUESTS = 5
 local MAX_REQUEST_BYTES = mmin(100 * 1024 * 1024, mmax(65536, mfloor(tonumber(_G.CE_MCP_MAX_REQUEST_BYTES) or (32 * 1024 * 1024))))
+local PRE_AUTH_MAX_REQUEST_BYTES = mmin(MAX_REQUEST_BYTES, mmax(4096, mfloor(tonumber(_G.CE_MCP_PRE_AUTH_MAX_REQUEST_BYTES) or 65536)))
 local IDLE_KICK_MS = tonumber(_G.CE_MCP_IDLE_KICK_MS) or 60000
+local PRE_AUTH_KICK_MS = mmin((IDLE_KICK_MS > 0) and IDLE_KICK_MS or 10000, mmax(500, mfloor(tonumber(_G.CE_MCP_PRE_AUTH_KICK_MS) or 2500)))
 
 local function getAuthToken()
     local tok = rawget(_G, "CE_MCP_AUTH_TOKEN")
@@ -82,6 +84,9 @@ serverState.pending_cancelled_scans = serverState.pending_cancelled_scans or {}
 serverState.rtti_cache = serverState.rtti_cache or { pid = nil, map = {}, count = 0 }
 serverState.scan_unicode = serverState.scan_unicode or false
 serverState.scan_case_sensitive = serverState.scan_case_sensitive or false
+if serverState.clientAuthenticated == nil then
+    serverState.clientAuthenticated = (serverState.connected == true)
+end
 
 -- ============================================================================
 -- CORE UTILITIES
@@ -582,6 +587,7 @@ do
 
     local ENC_ESC = { ["\\"] = "\\\\", ['"'] = '\\"', ["\b"] = "\\b", ["\f"] = "\\f", ["\n"] = "\\n", ["\r"] = "\\r", ["\t"] = "\\t" }
     local MAX_JSON_DEPTH = 64
+    local MAX_JSON_NODES = math.min(2000000, math.max(1024, lmfloor(ltonumber(_G and _G.CE_MCP_MAX_JSON_NODES) or 80000)))
     for b = 0, 31 do local c = lschar(b); if not ENC_ESC[c] then ENC_ESC[c] = lsformat("\\u%04x", b) end end
     local DEC_ESC = { ["\\"] = "\\", ['"'] = '"', ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t" }
     local SMALL_INT, SMALL_INT_C = {}, {}
@@ -802,7 +808,7 @@ do
 
     local decode_value
 
-    local function decode_array(str, pos, len, depth)
+    local function decode_array(str, pos, len, depth, budget)
         if depth > MAX_JSON_DEPTH then return nil, "JSON nesting depth exceeded" end
         local arr, n, hasNull = {}, 0, false
         pos = pos + 1
@@ -811,7 +817,7 @@ do
         if b == 93 then return arr, pos + 1 end
         while true do
             local val
-            val, pos = decode_value(str, pos, len, depth + 1)
+            val, pos = decode_value(str, pos, len, depth + 1, budget)
             if ltype(pos) ~= "number" then return nil, pos or "invalid array value" end
             n = n + 1
             if val == nil then hasNull = true else arr[n] = val end
@@ -826,7 +832,7 @@ do
         end
     end
 
-    local function decode_object(str, pos, len, depth)
+    local function decode_object(str, pos, len, depth, budget)
         if depth > MAX_JSON_DEPTH then return nil, "JSON nesting depth exceeded" end
         local obj = {}
         pos = pos + 1
@@ -850,7 +856,7 @@ do
             if b ~= 58 then return nil, "expected ':'" end
             pos = pos + 1
             local val
-            val, pos = decode_value(str, pos, len, depth + 1)
+            val, pos = decode_value(str, pos, len, depth + 1, budget)
             if ltype(pos) ~= "number" then return nil, pos or "invalid object value" end
             obj[key] = val
             b = lsbyte(str, pos)
@@ -865,10 +871,15 @@ do
 
     local function isAlpha(b) return b ~= nil and ((b >= 65 and b <= 90) or (b >= 97 and b <= 122)) end
 
-    decode_value = function(str, pos, len, depth)
+    decode_value = function(str, pos, len, depth, budget)
         pos = pos or 1
         depth = depth or 1
         if depth > MAX_JSON_DEPTH then return nil, "JSON nesting depth exceeded" end
+        if budget then
+            local n = budget[1] + 1
+            if n > MAX_JSON_NODES then return nil, "JSON node limit exceeded" end
+            budget[1] = n
+        end
         local b = lsbyte(str, pos)
         if b and b <= 32 then pos, b = skipws(str, pos, len) end
         if pos > len then return nil, "unexpected end of input" end
@@ -877,8 +888,8 @@ do
             if e and lsbyte(str, e) == 34 then return lssub(str, pos + 1, e - 1), e + 1 end
             if not e then return nil, "expected closing quote" end
             return decode_string(str, pos, e)
-        elseif b == 123 then return decode_object(str, pos, len, depth)
-        elseif b == 91 then return decode_array(str, pos, len, depth)
+        elseif b == 123 then return decode_object(str, pos, len, depth, budget)
+        elseif b == 91 then return decode_array(str, pos, len, depth, budget)
         elseif (b >= 48 and b <= 57) or b == 45 then
             local _, e = lsfind(str, "^-?%d+%.?%d*[eE]?[+-]?%d*", pos)
             if not e then return nil, "invalid number" end
@@ -891,11 +902,99 @@ do
         return nil, "invalid literal"
     end
 
+    local function skip_json_string(str, pos)
+        local e = lsfind(str, '["\\]', pos + 1)
+        if not e then return nil end
+        if lsbyte(str, e) == 34 then return e + 1 end
+        while true do
+            e = lsfind(str, '["\\]', e + 2)
+            if not e then return nil end
+            if lsbyte(str, e) == 34 then return e + 1 end
+        end
+    end
+
+    local function skip_json_value(str, pos, len)
+        local b = lsbyte(str, pos)
+        if b and b <= 32 then pos, b = skipws(str, pos, len) end
+        if pos > len then return nil end
+        if b == 34 then return skip_json_string(str, pos)
+        elseif b == 123 or b == 91 then
+            local depth = 1
+            pos = pos + 1
+            while pos <= len and depth > 0 do
+                local p = lsfind(str, '["{}%[%]]', pos)
+                if not p then return nil end
+                local c = lsbyte(str, p)
+                if c == 34 then
+                    pos = skip_json_string(str, p)
+                    if not pos then return nil end
+                elseif c == 123 or c == 91 then
+                    depth = depth + 1
+                    if depth > MAX_JSON_DEPTH then return nil end
+                    pos = p + 1
+                else
+                    depth = depth - 1
+                    pos = p + 1
+                end
+            end
+            return depth == 0 and pos or nil
+        else
+            local nextDelim = lsfind(str, "[,}%s]", pos)
+            return nextDelim or (len + 1)
+        end
+    end
+
+    -- Linear-time, zero-allocation top-level auth_token extractor for PipeWorker pre-auth checks.
+    json.extractAuthToken = function(str)
+        if ltype(str) ~= "string" then return nil end
+        local len = #str
+        local pos, b = skipws(str, 1, len)
+        if b ~= 123 then return nil end
+        pos = pos + 1
+        pos, b = skipws(str, pos, len)
+        if b == 125 then return nil end
+        local keys = 0
+        while pos <= len do
+            if b ~= 34 then return nil end
+            keys = keys + 1
+            if keys > 64 then return nil end
+            local key
+            local e = lsfind(str, '["\\]', pos + 1)
+            if e and lsbyte(str, e) == 34 then
+                key, pos = lssub(str, pos + 1, e - 1), e + 1
+            elseif not e then
+                return nil
+            else
+                key, pos = decode_string(str, pos, e)
+                if not key then return nil end
+            end
+            pos, b = skipws(str, pos, len)
+            if b ~= 58 then return nil end
+            pos = pos + 1
+            pos, b = skipws(str, pos, len)
+            if key == "auth_token" then
+                if b ~= 34 then return nil end
+                local tok, nextPos = decode_string(str, pos)
+                if not tok or ltype(nextPos) ~= "number" then return nil end
+                return tok
+            end
+            pos = skip_json_value(str, pos, len)
+            if not pos then return nil end
+            pos, b = skipws(str, pos, len)
+            if b == 125 then return nil end
+            if b ~= 44 then return nil end
+            pos = pos + 1
+            pos, b = skipws(str, pos, len)
+        end
+        return nil
+    end
+
     decode = function(str, pos)
         if ltype(str) ~= "string" then return nil, "expected string" end
         local len = #str
-        if pos ~= nil then return decode_value(str, pos, len, 1) end
-        local val, nextPos = decode_value(str, 1, len, 1)
+        local budget = { 0 }
+        if pos ~= nil then return decode_value(str, pos, len, 1, budget) end
+        local val, nextPos = decode_value(str, 1, len, 1, budget)
         if ltype(nextPos) ~= "number" then return nil, nextPos end
         if skipws(str, nextPos, len) <= len then return nil, "trailing data" end
         return val, nextPos
@@ -1673,8 +1772,87 @@ do
         return fillScanMeta({ success = true, function_address = toHex(funcAddr), count = #scan.results, callers = scan.results }, scan)
     end
 
+    -- Single-pass LCP scanner for generate_signature: matches targetBytes[1..minBytes] once and tracks LCP.
+    local function scanSignatureLcpRange(startAddr, scanSize, targetBytes, minBytes, availLen, targetAddr, regionEnd, timeBudgetMs, state, prefixStr)
+        local overlap = mmax(availLen - 1, 0)
+        local winEnd = startAddr + scanSize
+        local effectiveRegionEnd = (regionEnd and regionEnd > winEnd) and regionEnd or winEnd
+        local maxReadEnd = mmin(effectiveRegionEnd, winEnd + overlap)
+        prefixStr = prefixStr or schar(tunpack(targetBytes, 1, minBytes))
+
+        local scanned, truncated = scanPagedRange(startAddr, scanSize, minBytes, overlap, maxReadEnd, timeBudgetMs, function(bytes, chunkAddr, maxIndex, scanStarted)
+            local nBytes = #bytes
+            local winStart, hits = 1, 0
+            while winStart <= maxIndex do
+                if serverState.shutdownRequested then
+                    state.aborted = true
+                    return true, chunkAddr + winStart - 1, true
+                end
+                if winStart > 1 and tickDiffMs(getTickCount(), scanStarted) > timeBudgetMs then
+                    state.timedOut = true
+                    return true, chunkAddr + winStart - 1, true
+                end
+                local winLast = mmin(winStart + 2047, maxIndex)
+                local s = schar(tunpack(bytes, winStart, winLast + minBytes - 1))
+                local f = sfind(s, prefixStr, 1, true)
+                while f do
+                    local i = winStart + f - 1
+                    if i > winLast then break end
+                    hits = hits + 1
+                    if (hits & 255) == 0 then
+                        if serverState.shutdownRequested then
+                            state.aborted = true
+                            return true, chunkAddr + i - 1, true
+                        end
+                        if tickDiffMs(getTickCount(), scanStarted) > timeBudgetMs then
+                            state.timedOut = true
+                            return true, chunkAddr + i - 1, true
+                        end
+                    end
+                    local matchAddr = chunkAddr + i - 1
+                    local maxLcp = mmin(availLen, effectiveRegionEnd - matchAddr)
+                    local lcp = minBytes
+                    local availInBuf = mmin(maxLcp, nBytes - i + 1)
+                    while lcp < availInBuf and bytes[i + lcp] == targetBytes[lcp + 1] do
+                        lcp = lcp + 1
+                    end
+                    if lcp == availInBuf and lcp < maxLcp then
+                        local need = maxLcp - lcp
+                        local okExtra, extra = pcall(readBytes, matchAddr + lcp, need, true)
+                        if okExtra and type(extra) == "table" and #extra > 0 then
+                            local nExtra = mmin(need, #extra)
+                            for k = 1, nExtra do
+                                if extra[k] ~= targetBytes[lcp + 1] then break end
+                                lcp = lcp + 1
+                            end
+                        end
+                    end
+                    if matchAddr == targetAddr then
+                        if lcp > state.selfLcp then state.selfLcp = lcp end
+                    else
+                        if lcp > state.maxOtherLcp then state.maxOtherLcp = lcp end
+                    end
+                    if lcp >= availLen then
+                        state.fullMatchCount = state.fullMatchCount + 1
+                        if state.fullMatchCount >= 2 then
+                            return true, matchAddr + 1, false
+                        end
+                    end
+                    f = sfind(s, prefixStr, f + 1, true)
+                end
+                winStart = winLast + 1
+            end
+            return false
+        end)
+        if truncated and (not state.aborted) and state.fullMatchCount < 2 then
+            state.timedOut = true
+        end
+        return scanned
+    end
+
     aobUtil.parseAobPattern = parseAobPattern
     aobUtil.scanAobRange = scanAobRange
+    aobUtil.scanSignatureLcpRange = scanSignatureLcpRange
 end
 
 -- ============================================================================
@@ -3670,7 +3848,7 @@ function commandHandlers.status(params)
     local asyncJob = serverState.async_scan
     return {
         success = true, version = VERSION, pipe_name = PIPE_NAME, auth_required = getAuthToken() ~= nil,
-        client_connected = serverState.connected == true, idle_kick_ms = IDLE_KICK_MS,
+        client_connected = serverState.connected == true, idle_kick_ms = IDLE_KICK_MS, pre_auth_kick_ms = PRE_AUTH_KICK_MS,
         client_idle_ms = (serverState.connected == true and serverState.lastActivityTick) and tickDiffMs(getTickCount(), serverState.lastActivityTick) or nil,
         worker_running = serverState.workerDone ~= true, worker_generation = serverState.workerGeneration or 0,
         worker_version = serverState.workerVersion, worker_transport_version = serverState.workerTransportVersion,
@@ -3881,59 +4059,50 @@ function commandHandlers.generate_signature(params)
     end
     if lengths[#lengths] ~= availLen then lengths[#lengths + 1] = availLen end
 
-    local timedOut, aborted = false, false
-    local bestSig, bestLen, bestMatches = nil, nil, nil
-    for li = 1, #lengths do
-        if serverState.shutdownRequested then aborted = true; break end
-        local elapsed = tickDiffMs(getTickCount(), started)
-        if elapsed >= timeBudgetMs then timedOut = true; break end
+    local state = { selfLcp = 0, maxOtherLcp = 0, fullMatchCount = 0, aborted = false, timedOut = false }
+    local prefixStr = schar(tunpack(targetBytes, 1, minBytes))
+    for ri = 1, #scopeRegions do
+        if serverState.shutdownRequested then state.aborted = true; break end
+        local remBudget = timeBudgetMs - tickDiffMs(getTickCount(), started)
+        if remBudget <= 0 then state.timedOut = true; break end
+        local reg = scopeRegions[ri]
+        aobUtil.scanSignatureLcpRange(reg.start, reg.size, targetBytes, minBytes, availLen, addr, reg.region_end, remBudget, state, prefixStr)
+        if state.aborted or state.timedOut or state.fullMatchCount >= 2 then break end
         lastYield = maybePumpUi(lastYield, 25)
-
-        local candLen = lengths[li]
-        local sig = formatBytesHex(targetBytes, 1, candLen)
-        local stats = aobUtil.parseAobPattern(sig)
-        if stats then
-            local matches, scanTrunc = 0, false
-            for ri = 1, #scopeRegions do
-                if serverState.shutdownRequested then aborted = true; break end
-                local remBudget = timeBudgetMs - tickDiffMs(getTickCount(), started)
-                if remBudget <= 0 then timedOut = true; scanTrunc = true; break end
-                local reg = scopeRegions[ri]
-                local found, _, wTrunc = aobUtil.scanAobRange(reg.start, reg.size, stats, 2 - matches, remBudget, 1, reg.region_end)
-                matches = matches + #found
-                if wTrunc and matches < 2 then scanTrunc = true; timedOut = true; break end
-                if matches >= 2 then break end
-                lastYield = maybePumpUi(lastYield, 25)
-            end
-            if aborted then break end
-            bestSig, bestLen, bestMatches = sig, candLen, matches
-            if matches == 1 and not scanTrunc then
-                local totalElapsed = tickDiffMs(getTickCount(), started)
-                return {
-                    success = true, address = toHex(addr), signature = sig, offset_from_start = 0,
-                    byte_count = candLen, method = "budgeted", scope = scopeName or "executable_regions",
-                    elapsed_ms = totalElapsed, time_budget_ms = timeBudgetMs,
-                    usage_hint = sformat("aob_scan('%s') then add offset 0 to reach target", sig),
-                }
-            end
-            if timedOut then break end
-        end
     end
 
     local totalElapsed = tickDiffMs(getTickCount(), started)
-    if aborted then
+    if state.aborted then
         return { success = false, address = toHex(addr), method = "budgeted", aborted = true, truncated = true, elapsed_ms = totalElapsed, error = "generate_signature aborted: bridge shutdown requested" }
     end
-    if timedOut then
+    if state.timedOut then
+        local bestLen = availLen
+        for li = 1, #lengths do
+            if lengths[li] > state.maxOtherLcp then bestLen = lengths[li]; break end
+        end
+        local bestSig = formatBytesHex(targetBytes, 1, bestLen)
         return {
             success = false, address = toHex(addr), method = "budgeted", timed_out = true, truncated = true,
             elapsed_ms = totalElapsed, time_budget_ms = timeBudgetMs, last_candidate = bestSig, last_byte_count = bestLen,
             error = "generate_signature exceeded time_budget_ms (" .. tostring(timeBudgetMs) .. " ms) before proving uniqueness",
         }
     end
+    for li = 1, #lengths do
+        local candLen = lengths[li]
+        if state.selfLcp >= candLen and candLen > state.maxOtherLcp then
+            local sig = formatBytesHex(targetBytes, 1, candLen)
+            return {
+                success = true, address = toHex(addr), signature = sig, offset_from_start = 0,
+                byte_count = candLen, method = "budgeted", scope = scopeName or "executable_regions",
+                elapsed_ms = totalElapsed, time_budget_ms = timeBudgetMs,
+                usage_hint = sformat("aob_scan('%s') then add offset 0 to reach target", sig),
+            }
+        end
+    end
+    local bestSig = formatBytesHex(targetBytes, 1, availLen)
     return {
         success = false, address = toHex(addr), method = "budgeted", truncated = false,
-        elapsed_ms = totalElapsed, time_budget_ms = timeBudgetMs, last_candidate = bestSig, last_byte_count = bestLen, matches_found = bestMatches,
+        elapsed_ms = totalElapsed, time_budget_ms = timeBudgetMs, last_candidate = bestSig, last_byte_count = availLen, matches_found = state.fullMatchCount,
         error = "Could not generate unique signature within " .. tostring(availLen) .. " bytes - pattern not unique enough",
     }
 end
@@ -4095,6 +4264,7 @@ local function dispatchRequest(jsonRequest)
     local method, params, rawId, authToken = request.method, request.params, request.id, getAuthToken()
     local id = (type(rawId) == "number" or (type(rawId) == "string" and #rawId <= 128)) and rawId or nil
     if not authToken or not tokensEqual(request.auth_token, authToken) then return encodeRpcError(-32001, "Unauthorized: missing or invalid auth_token", id) end
+    serverState.clientAuthenticated = true
     if type(method) ~= "string" or method == "" or #method > 128 then return encodeRpcError(-32600, "Invalid Request: method must be a non-empty string (max 128 chars)", id) end
     if params == nil then params = {} end
     if type(params) ~= "table" or rawget(params, 1) ~= nil or getmetatable(params) ~= nil then return encodeRpcError(-32602, "params must be an object", id) end
@@ -4119,24 +4289,64 @@ serverState.dispatcherVersion = VERSION
 -- ============================================================================
 local function PipeWorker(thread)
     local generation = serverState.workerGeneration or 0
+    local consecutiveUnauth, lastUnauthWarnTick = 0, nil
     log("Worker Thread Started #" .. tostring(generation) .. " - Waiting for connection...")
+    local function writePipeResponse(pipe, response)
+        local rLen = #response
+        serverState.workerWriting = true
+        local okWH, hdrWritten = pcall(function() return pipe.writeBytes({ rLen & 0xFF, (rLen >> 8) & 0xFF, (rLen >> 16) & 0xFF, (rLen >> 24) & 0xFF }) end)
+        if (not okWH) or (not pipe.Connected) or type(hdrWritten) ~= "number" or hdrWritten < 4 then
+            serverState.workerWriting = false
+            if not thread.Terminated then log("Thread: writeBytes failed (" .. tostring(hdrWritten) .. "), reconnecting client") end
+            return false
+        end
+        local okWB, bodyWritten = pcall(function() return pipe.writeString(response) end)
+        serverState.workerWriting = false
+        if (not okWB) or (not pipe.Connected) or type(bodyWritten) ~= "number" or bodyWritten < rLen then
+            if not thread.Terminated then log("Thread: writeString failed (" .. tostring(bodyWritten) .. "), reconnecting client") end
+            return false
+        end
+        return true
+    end
     while not thread.Terminated and serverState.workerGeneration == generation do
         local pipe = createPipe(PIPE_NAME, 65536, 65536)
         if not pipe then log("Fatal: Failed to create pipe"); if serverState.workerGeneration == generation then serverState.workerDone = true end; return end
         if serverState.workerGeneration == generation then serverState.workerPipe = pipe end
         local okAccept, acceptErr = pcall(function() pipe.acceptConnection() end)
         if (not okAccept) and (not thread.Terminated) then log("Thread: acceptConnection failed: " .. tostring(acceptErr)) end
+        local connAuthenticated = false
+        local hadClient = false
         if pipe.Connected and not thread.Terminated and serverState.workerGeneration == generation then
-            log("Client Connected"); serverState.connected = true
+            hadClient = true
+            serverState.clientAuthenticated = false
+            serverState.connectTick = getTickCount()
+            serverState.connected = true
+            log("Client Connected")
             local consecutiveBad = 0
             while not thread.Terminated and pipe.Connected and serverState.workerGeneration == generation do
                 local ok, lenBytes = pcall(function() return pipe.readBytes(4) end)
                 if ok and lenBytes and #lenBytes == 4 then
                     local len = lenBytes[1] + (lenBytes[2] * 256) + (lenBytes[3] * 65536) + (lenBytes[4] * 16777216)
-                    if len > 0 and len < MAX_REQUEST_BYTES then
+                    local maxLen = connAuthenticated and MAX_REQUEST_BYTES or PRE_AUTH_MAX_REQUEST_BYTES
+                    if (not connAuthenticated) and len >= PRE_AUTH_MAX_REQUEST_BYTES then
+                        local errRespJson = encodeRpcError(-32001, "Unauthorized: pre-auth frame exceeds size limit")
+                        writePipeResponse(pipe, errRespJson)
+                        if not thread.Terminated then log("Thread: rejecting oversized pre-auth payload (" .. tostring(len) .. " bytes), disconnecting client") end
+                        break
+                    elseif len > 0 and len < maxLen then
                         local okPayload, payload = pcall(function() return pipe.readString(len) end)
                         if okPayload and payload and #payload == len then
                             local response, errorCode
+                            if not connAuthenticated then
+                                local expectedTok = getAuthToken()
+                                local providedTok = json.extractAuthToken(payload)
+                                if not expectedTok or not tokensEqual(providedTok, expectedTok) then
+                                    response, errorCode = encodeRpcError(-32001, "Unauthorized: missing or invalid auth_token")
+                                    writePipeResponse(pipe, response)
+                                    if not thread.Terminated then log("Thread: disconnecting unauthorized client") end
+                                    break
+                                end
+                            end
                             thread.synchronize(function()
                                 if serverState.shutdownRequested or serverState.workerGeneration ~= generation then return end
                                 serverState.dispatchInProgress = true
@@ -4146,17 +4356,7 @@ local function PipeWorker(thread)
                                 serverState.dispatchInProgress = false
                             end)
                             if response and not thread.Terminated and serverState.workerGeneration == generation then
-                                local rLen = #response
-                                serverState.workerWriting = true
-                                local okWH, hdrWritten = pcall(function() return pipe.writeBytes({ rLen & 0xFF, (rLen >> 8) & 0xFF, (rLen >> 16) & 0xFF, (rLen >> 24) & 0xFF }) end)
-                                if (not okWH) or (not pipe.Connected) or type(hdrWritten) ~= "number" or hdrWritten < 4 then
-                                    serverState.workerWriting = false; if not thread.Terminated then log("Thread: writeBytes failed (" .. tostring(hdrWritten) .. "), reconnecting client") end; break
-                                end
-                                local okWB, bodyWritten = pcall(function() return pipe.writeString(response) end)
-                                serverState.workerWriting = false
-                                if (not okWB) or (not pipe.Connected) or type(bodyWritten) ~= "number" or bodyWritten < rLen then
-                                    if not thread.Terminated then log("Thread: writeString failed (" .. tostring(bodyWritten) .. "), reconnecting client") end; break
-                                end
+                                if not writePipeResponse(pipe, response) then break end
                                 if errorCode == -32001 then
                                     if not thread.Terminated then log("Thread: disconnecting unauthorized client") end
                                     break
@@ -4167,6 +4367,10 @@ local function PipeWorker(thread)
                                         break
                                     end
                                 else
+                                    if serverState.clientAuthenticated == true then
+                                        connAuthenticated = true
+                                        consecutiveUnauth = 0
+                                    end
                                     consecutiveBad = 0
                                 end
                             end
@@ -4174,12 +4378,32 @@ local function PipeWorker(thread)
                     else if not thread.Terminated then log("Thread: invalid payload length (" .. tostring(len) .. "), reconnecting client") end; break end
                 elseif pipe.Connected and not thread.Terminated then log("Thread: readBytes failed while connected, reconnecting client"); break end
             end
-            serverState.connected = false; log("Client Disconnected")
+            serverState.connected = false
+            serverState.clientAuthenticated = false
+            serverState.connectTick = nil
+            log("Client Disconnected")
         end
         if serverState.workerGeneration == generation and serverState.workerPipe == pipe then serverState.workerPipe = nil end
         local destroyedMap = serverState.destroyedPipes
         if not (destroyedMap and destroyedMap[pipe]) then pcall(function() pipe.disconnect() end); safeDestroy(pipe) else destroyedMap[pipe] = nil end
-        if not thread.Terminated and serverState.workerGeneration == generation then sleep(10) end
+        if hadClient and (not connAuthenticated) and (not thread.Terminated) and serverState.workerGeneration == generation then
+            consecutiveUnauth = consecutiveUnauth + 1
+            local backoffMs = mmin(2000, 100 * (1 << mmin(consecutiveUnauth - 1, 5)))
+            local nowTick = getTickCount()
+            if lastUnauthWarnTick == nil or tickDiffMs(nowTick, lastUnauthWarnTick) >= 5000 then
+                lastUnauthWarnTick = nowTick
+                log("Warning: " .. tostring(consecutiveUnauth) .. " consecutive unauthenticated client disconnect(s); backing off " .. tostring(backoffMs) .. "ms")
+            end
+            local slept = 0
+            while slept < backoffMs and not thread.Terminated and serverState.workerGeneration == generation do
+                local step = mmin(50, backoffMs - slept)
+                sleep(step)
+                slept = slept + step
+            end
+        else
+            if connAuthenticated then consecutiveUnauth = 0 end
+            if not thread.Terminated and serverState.workerGeneration == generation then sleep(10) end
+        end
     end
     if serverState.workerGeneration == generation then serverState.workerDone = true end
     log("Worker Thread Terminated #" .. tostring(generation))
@@ -4187,11 +4411,21 @@ end
 
 local function idleWatchdogTick()
     pcall(scanLife.drainPending)
-    if IDLE_KICK_MS <= 0 then return end
     local pipe = serverState.workerPipe
     if not pipe or serverState.connected ~= true or serverState.dispatchInProgress == true or serverState.workerWriting == true then serverState.idleWatchPipe = nil; return end
     local now = getTickCount()
     if serverState.idleWatchPipe ~= pipe then serverState.idleWatchPipe, serverState.idleWatchSince = pipe, now end
+    if serverState.clientAuthenticated ~= true then
+        if PRE_AUTH_KICK_MS <= 0 then return end
+        local since = serverState.connectTick or serverState.idleWatchSince or now
+        local elapsed = tickDiffMs(now, since)
+        if elapsed >= PRE_AUTH_KICK_MS then
+            log("Disconnecting unauthenticated MCP client after " .. tostring(elapsed) .. "ms pre-auth timeout")
+            serverState.idleWatchPipe = nil; pcall(function() pipe.disconnect() end)
+        end
+        return
+    end
+    if IDLE_KICK_MS <= 0 then return end
     local last, act = serverState.idleWatchSince or now, serverState.lastActivityTick
     if act and tickDiffMs(now, act) < tickDiffMs(now, last) then last = act end
     local elapsed = tickDiffMs(now, last)
@@ -4203,9 +4437,9 @@ end
 
 local function startIdleWatchdog()
     safeDestroy(serverState.idleTimer); serverState.idleTimer = nil
-    if IDLE_KICK_MS <= 0 or type(createTimer) ~= "function" then return end
+    if (IDLE_KICK_MS <= 0 and PRE_AUTH_KICK_MS <= 0) or type(createTimer) ~= "function" then return end
     local ok, timer = pcall(createTimer, nil, false); if not ok or not timer then return end
-    timer.Interval, timer.OnTimer, timer.Enabled = 1000, function() pcall(idleWatchdogTick) end, true
+    timer.Interval, timer.OnTimer, timer.Enabled = 500, function() pcall(idleWatchdogTick) end, true
     serverState.idleTimer = timer
 end
 
@@ -4242,6 +4476,7 @@ function StopMCPBridge()
     if serverState.workerPipe then local pipe = serverState.workerPipe; serverState.workerPipe = nil; pcall(function() pipe.disconnect() end); safeDestroy(pipe) end
     safeDestroy(serverState.timer); serverState.timer = nil
     serverState.workerVersion, serverState.workerTransportVersion, serverState.workerPipeName, serverState.workerHotReload, serverState.workerWriting = nil, nil, nil, false, false
+    serverState.clientAuthenticated, serverState.connectTick = false, nil
     cleanupZombieState(); log("Server Stopped")
     return true
 end
@@ -4260,7 +4495,7 @@ function StartMCPBridge(forceRestart)
     end
     if StopMCPBridge() == false then log("MCP Bridge start skipped: previous worker is still shutting down. Re-run after it exits."); return false end
     log("Starting MCP Bridge v" .. VERSION)
-    serverState.running, serverState.connected, serverState.shutdownRequested, serverState.workerWriting, serverState.destroyedPipes = true, false, false, false, {}
+    serverState.running, serverState.connected, serverState.clientAuthenticated, serverState.connectTick, serverState.shutdownRequested, serverState.workerWriting, serverState.destroyedPipes = true, false, false, nil, false, false, {}
     startIdleWatchdog()
     serverState.workerGeneration = (serverState.workerGeneration or 0) + 1
     serverState.workerDone, serverState.workerVersion, serverState.workerTransportVersion, serverState.workerPipeName, serverState.workerHotReload, serverState.dispatchInProgress = false, VERSION, TRANSPORT_VERSION, PIPE_NAME, true, false
