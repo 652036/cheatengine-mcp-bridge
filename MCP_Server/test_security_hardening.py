@@ -572,6 +572,362 @@ class LuaBridgeHardeningTests(unittest.TestCase):
         self.assertEqual(len(written), 1)
         self.assertEqual(json.loads(written[0])["error"]["code"], -32001)
 
+    def _boot_lua_bridge_for_worker_tests(self, **globals_override):
+        rt = LuaRuntime(unpack_returned_tuples=True)
+        g = rt.globals()
+        worker_fn_holder = {}
+        logs = []
+        sleeps = []
+        now = {"tick": 1000}
+        g["CE_MCP_AUTH_TOKEN"] = "synthetic-secret"
+        g["getTickCount"] = lambda: now["tick"]
+        g["getOpenedProcessID"] = lambda: 1234
+        g["targetIs64Bit"] = lambda: True
+        g["getAddressSafe"] = lambda s: None
+        g["createTimer"] = lambda *args: None
+        g["print"] = lambda *args: logs.append(" ".join(str(a) for a in args))
+        g["sleep"] = lambda ms: sleeps.append(int(ms))
+
+        for k, v in globals_override.items():
+            g[k] = v
+
+        def capture_thread(fn):
+            worker_fn_holder["fn"] = fn
+            return types.SimpleNamespace(Terminated=False, terminate=lambda: None, destroy=lambda: None)
+
+        g["createThread"] = capture_thread
+        lua_src = (Path(MCP_SERVER_DIR) / "ce_mcp_bridge.lua").read_text(encoding="utf-8")
+        lua_src += "\n_G.__TEST_WATCHDOG = idleWatchdogTick\n"
+        rt.execute(lua_src)
+        return rt, g, worker_fn_holder, logs, sleeps, now
+
+    def test_lua_pipe_worker_rejects_oversized_pre_auth_frame_without_synchronize(self):
+        rt, g, worker_fn_holder, _logs, _sleeps, _now = self._boot_lua_bridge_for_worker_tests(
+            CE_MCP_PRE_AUTH_MAX_REQUEST_BYTES=4096
+        )
+        sync_calls = {"count": 0}
+        read_string_calls = {"count": 0}
+        written = []
+        disconnected = {"called": False}
+
+        def on_sync(cb):
+            sync_calls["count"] += 1
+            cb()
+
+        thread_obj = types.SimpleNamespace(Terminated=False, synchronize=on_sync)
+
+        class OversizedFakePipe:
+            Connected = True
+
+            def acceptConnection(self):
+                pass
+
+            def readBytes(self, _n):
+                b = struct.pack("<I", 100_000)
+                return rt.table_from([b[0], b[1], b[2], b[3]])
+
+            def readString(self, _n):
+                read_string_calls["count"] += 1
+                return "A" * _n
+
+            def writeBytes(self, _b):
+                return 4
+
+            def writeString(self, s):
+                written.append(s)
+                return len(s)
+
+            def disconnect(self):
+                disconnected["called"] = True
+                thread_obj.Terminated = True
+
+            def destroy(self):
+                pass
+
+        g["createPipe"] = lambda *args: OversizedFakePipe()
+        worker_fn_holder["fn"](thread_obj)
+        self.assertTrue(disconnected["called"])
+        self.assertEqual(read_string_calls["count"], 0)
+        self.assertEqual(sync_calls["count"], 0)
+        self.assertEqual(len(written), 1)
+        self.assertEqual(json.loads(written[0])["error"]["code"], -32001)
+
+    def test_lua_pipe_worker_rejects_unauth_payload_before_synchronize_and_allows_large_post_auth(self):
+        rt, g, worker_fn_holder, _logs, _sleeps, _now = self._boot_lua_bridge_for_worker_tests(
+            CE_MCP_PRE_AUTH_MAX_REQUEST_BYTES=4096
+        )
+        sync_calls = {"count": 0}
+
+        def on_sync(cb):
+            sync_calls["count"] += 1
+            cb()
+
+        # 1) Unauthenticated flat-array payload within pre-auth cap must never call thread.synchronize
+        unauth_frame = ("[" + ",".join(["0"] * 1500) + "]").encode("utf-8")
+        self.assertLess(len(unauth_frame), 4096)
+        written_unauth = []
+        thread_unauth = types.SimpleNamespace(Terminated=False, synchronize=on_sync)
+
+        class UnauthPipe:
+            Connected = True
+            sent = False
+
+            def acceptConnection(self):
+                pass
+
+            def readBytes(self, _n):
+                if self.sent:
+                    thread_unauth.Terminated = True
+                    return None
+                b = struct.pack("<I", len(unauth_frame))
+                return rt.table_from([b[0], b[1], b[2], b[3]])
+
+            def readString(self, _n):
+                self.sent = True
+                return unauth_frame.decode("utf-8")
+
+            def writeBytes(self, _b):
+                return 4
+
+            def writeString(self, s):
+                written_unauth.append(s)
+                return len(s)
+
+            def disconnect(self):
+                thread_unauth.Terminated = True
+
+            def destroy(self):
+                pass
+
+        g["createPipe"] = lambda *args: UnauthPipe()
+        worker_fn_holder["fn"](thread_unauth)
+        self.assertEqual(sync_calls["count"], 0)
+        self.assertEqual(len(written_unauth), 1)
+        self.assertEqual(json.loads(written_unauth[0])["error"]["code"], -32001)
+
+        # 2) Once authenticated, a subsequent frame > PRE_AUTH_MAX_REQUEST_BYTES succeeds
+        auth_ping = json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}, "auth_token": "synthetic-secret"
+        }).encode("utf-8")
+        large_eval = json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "ping",
+            "params": {"pad": "X" * 8000}, "auth_token": "synthetic-secret"
+        }).encode("utf-8")
+        self.assertGreater(len(large_eval), 4096)
+        frames = [auth_ping, large_eval]
+        idx = {"i": 0}
+        written_auth = []
+        thread_auth = types.SimpleNamespace(Terminated=False, synchronize=on_sync)
+
+        class AuthPipe:
+            Connected = True
+
+            def acceptConnection(self):
+                pass
+
+            def readBytes(self, _n):
+                if idx["i"] >= len(frames):
+                    thread_auth.Terminated = True
+                    return None
+                b = struct.pack("<I", len(frames[idx["i"]]))
+                return rt.table_from([b[0], b[1], b[2], b[3]])
+
+            def readString(self, _n):
+                data = frames[idx["i"]].decode("utf-8")
+                idx["i"] += 1
+                return data
+
+            def writeBytes(self, _b):
+                return 4
+
+            def writeString(self, s):
+                written_auth.append(s)
+                return len(s)
+
+            def disconnect(self):
+                pass
+
+            def destroy(self):
+                pass
+
+        g["createPipe"] = lambda *args: AuthPipe()
+        worker_fn_holder["fn"](thread_auth)
+        self.assertEqual(sync_calls["count"], 2)
+        self.assertEqual(len(written_auth), 2)
+        self.assertTrue(json.loads(written_auth[0])["result"]["success"])
+        self.assertTrue(json.loads(written_auth[1])["result"]["success"])
+
+    def test_lua_json_decode_enforces_max_json_nodes_on_flat_array_and_object(self):
+        rt, g, _worker_fn_holder, _logs, _sleeps, _now = self._boot_lua_bridge_for_worker_tests(
+            CE_MCP_MAX_JSON_NODES=2048
+        )
+        dispatch = g["__CE_MCP_BRIDGE_DISPATCHER"]
+
+        # Flat array exceeding MAX_JSON_NODES fails with -32700
+        flat_arr = json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "ping",
+            "params": {"items": [0] * 3000}, "auth_token": "synthetic-secret"
+        })
+        raw_arr, code_arr = dispatch(flat_arr)
+        self.assertEqual(code_arr, -32700)
+        self.assertEqual(json.loads(raw_arr)["error"]["code"], -32700)
+
+        # Flat object exceeding MAX_JSON_NODES fails with -32700
+        flat_obj = json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "ping",
+            "params": {f"k{i}": i for i in range(3000)}, "auth_token": "synthetic-secret"
+        })
+        raw_obj, code_obj = dispatch(flat_obj)
+        self.assertEqual(code_obj, -32700)
+        self.assertEqual(json.loads(raw_obj)["error"]["code"], -32700)
+
+        # Payload within MAX_JSON_NODES still succeeds
+        ok_req = json.dumps({
+            "jsonrpc": "2.0", "id": 3, "method": "ping",
+            "params": {"items": [0] * 100}, "auth_token": "synthetic-secret"
+        })
+        raw_ok, code_ok = dispatch(ok_req)
+        self.assertIsNone(code_ok)
+        self.assertTrue(json.loads(raw_ok)["result"]["success"])
+
+    def test_lua_pipe_worker_progressive_backoff_on_unauth_and_reset_on_auth(self):
+        rt, g, worker_fn_holder, logs, sleeps, now = self._boot_lua_bridge_for_worker_tests()
+        bad_req = json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}, "auth_token": "wrong"
+        }).encode("utf-8")
+        good_req = json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}, "auth_token": "synthetic-secret"
+        }).encode("utf-8")
+
+        # Simulate 4 unauth disconnects, then 1 valid auth connection, then 1 more unauth disconnect
+        plan = [bad_req, bad_req, bad_req, bad_req, good_req, bad_req]
+        conn_idx = {"n": 0}
+        per_conn_sleep = []
+        current_sleep_bucket = {"ms": 0}
+        thread_obj = types.SimpleNamespace(Terminated=False, synchronize=lambda cb: cb())
+
+        def tracking_sleep(ms):
+            sleeps.append(int(ms))
+            current_sleep_bucket["ms"] += int(ms)
+            now["tick"] += int(ms)
+
+        g["sleep"] = tracking_sleep
+
+        def make_pipe(*_args):
+            if conn_idx["n"] > 0:
+                per_conn_sleep.append(current_sleep_bucket["ms"])
+                current_sleep_bucket["ms"] = 0
+            if conn_idx["n"] >= len(plan):
+                thread_obj.Terminated = True
+                return None
+            frame = plan[conn_idx["n"]]
+            conn_idx["n"] += 1
+            state = {"read": False}
+
+            class SeqPipe:
+                Connected = True
+
+                def acceptConnection(self):
+                    pass
+
+                def readBytes(self, _n):
+                    if state["read"]:
+                        self.Connected = False
+                        return None
+                    b = struct.pack("<I", len(frame))
+                    return rt.table_from([b[0], b[1], b[2], b[3]])
+
+                def readString(self, _n):
+                    state["read"] = True
+                    return frame.decode("utf-8")
+
+                def writeBytes(self, _b):
+                    return 4
+
+                def writeString(self, s):
+                    return len(s)
+
+                def disconnect(self):
+                    self.Connected = False
+
+                def destroy(self):
+                    pass
+
+            return SeqPipe()
+
+        g["createPipe"] = make_pipe
+        worker_fn_holder["fn"](thread_obj)
+        # Backoff progression: 100, 200, 400, 800; then authenticated disconnect: 10; then reset to 100
+        self.assertEqual(per_conn_sleep, [100, 200, 400, 800, 10, 100])
+        # Every individual sleep slice is <= 50ms so StopMCPBridge stays responsive
+        self.assertTrue(all(ms <= 50 for ms in sleeps), sleeps)
+        # Token secret must never appear in logs
+        self.assertFalse(any("synthetic-secret" in line for line in logs))
+
+    def test_lua_pre_auth_watchdog_kicks_silent_unauth_client_even_when_idle_kick_disabled(self):
+        rt, g, _worker_fn_holder, _logs, _sleeps, now = self._boot_lua_bridge_for_worker_tests(
+            CE_MCP_IDLE_KICK_MS=0,
+            CE_MCP_PRE_AUTH_KICK_MS=2000,
+        )
+        watchdog = g["__TEST_WATCHDOG"]
+        state = g["__CE_MCP_BRIDGE_STATE"]
+        kicks = {"count": 0}
+
+        class WatchPipe:
+            def disconnect(self):
+                kicks["count"] += 1
+
+        # Silent unauthenticated client is kicked at PRE_AUTH_KICK_MS (2000ms) even with IDLE_KICK_MS=0
+        state["workerPipe"] = WatchPipe()
+        state["connected"] = True
+        state["clientAuthenticated"] = False
+        state["connectTick"] = 1000
+        state["dispatchInProgress"] = False
+        state["workerWriting"] = False
+
+        now["tick"] = 2500
+        watchdog()
+        self.assertEqual(kicks["count"], 0)
+
+        now["tick"] = 3000
+        watchdog()
+        self.assertEqual(kicks["count"], 1)
+
+        # Authenticated client keeps full IDLE_KICK_MS window (disabled here -> not kicked at 120s)
+        state["workerPipe"] = WatchPipe()
+        state["connected"] = True
+        state["clientAuthenticated"] = True
+        state["connectTick"] = 4000
+        now["tick"] = 124000
+        watchdog()
+        self.assertEqual(kicks["count"], 1)
+
+        # With default IDLE_KICK_MS=60000 and PRE_AUTH_KICK_MS=2500, authenticated client survives 30s
+        rt2, g2, _w2, _l2, _s2, now2 = self._boot_lua_bridge_for_worker_tests(
+            CE_MCP_IDLE_KICK_MS=60000,
+            CE_MCP_PRE_AUTH_KICK_MS=2500,
+        )
+        watchdog2 = g2["__TEST_WATCHDOG"]
+        state2 = g2["__CE_MCP_BRIDGE_STATE"]
+        kicks2 = {"count": 0}
+
+        class WatchPipe2:
+            def disconnect(self):
+                kicks2["count"] += 1
+
+        state2["workerPipe"] = WatchPipe2()
+        state2["connected"] = True
+        state2["clientAuthenticated"] = True
+        state2["connectTick"] = 1000
+        now2["tick"] = 1000
+        watchdog2()
+        now2["tick"] = 31000
+        watchdog2()
+        self.assertEqual(kicks2["count"], 0)
+        now2["tick"] = 61000
+        watchdog2()
+        self.assertEqual(kicks2["count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

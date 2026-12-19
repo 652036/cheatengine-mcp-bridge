@@ -655,6 +655,7 @@ def test_idle_watchdog():
     section("[idle] watchdog drops a silent client so others can connect")
     state["workerPipe"] = g["__make_pipe"]()
     state["connected"] = True
+    state["clientAuthenticated"] = True
     state["dispatchInProgress"] = False
     at(1000)
     at(1000 + 59000)
@@ -3240,6 +3241,92 @@ def test_transport_and_payload_caps():
     rt.execute("_G.__CE_MCP_BRIDGE_STATE.shutdownRequested = false")
     check("generate_signature aborts when shutdownRequested is set",
           r_sig_ab.get("success") is False and "shutdown" in r_sig_ab.get("error", "").lower(), r_sig_ab)
+
+    # Single-pass LCP regression tests: shared-prefix, non-unique, region-end truncation, partial-page seam, and readBytes count
+    rt.execute("""
+        _G.__lcp_orig_rb = _G.readBytes
+        _G.__lcp_orig_emr = _G.enumMemoryRegions
+        _G.__lcp_orig_em = _G.enumModules
+        local lcpBase = 0x150000000
+        local lcpSize = 0x50000 -- 320 KiB -> 3 x 128 KiB chunks
+        local lcpMem = {}
+        -- 64-byte unique target at lcpBase + 0x100
+        local pat = {}
+        for i = 1, 64 do pat[i] = ((i * 37) + 11) & 0xFF end
+        for i = 1, 64 do lcpMem[lcpBase + 0x100 + i - 1] = pat[i] end
+        -- Duplicate first 20 bytes at lcpBase + 0x21000 (chunk 2) so 8, 12, 16 are NOT unique -> must select 24
+        for i = 1, 20 do lcpMem[lcpBase + 0x21000 + i - 1] = pat[i] end
+        lcpMem[lcpBase + 0x21000 + 20] = (pat[21] ~ 0xFF)
+        -- Duplicate near region end (only 12 bytes remain before region_end) -> must NOT block 24
+        local nearEnd = lcpBase + lcpSize - 12
+        for i = 1, 12 do lcpMem[nearEnd + i - 1] = pat[i] end
+        -- Duplicate at partial-page seam (chunk 3 start - 4) with 28 matching bytes when enabled
+        _G.__lcp_mem = lcpMem
+        _G.__lcp_base = lcpBase
+        _G.__lcp_size = lcpSize
+        _G.__lcp_pat = pat
+        _G.__lcp_reads = 0
+        _G.__lcp_short_page_at = nil
+        _G.enumModules = function()
+            return { { Name = "lcp_mod.dll", Address = lcpBase, Size = lcpSize, Is64Bit = true, PathToFile = "" } }
+        end
+        _G.enumMemoryRegions = function()
+            return { { BaseAddress = lcpBase, RegionSize = lcpSize, Protect = 0x20, State = 0x1000 } }
+        end
+        _G.readBytes = function(addr, size, asTable)
+            _G.__lcp_reads = _G.__lcp_reads + 1
+            local n = size
+            if _G.__lcp_short_page_at and addr <= _G.__lcp_short_page_at and (addr + size) > _G.__lcp_short_page_at then
+                n = _G.__lcp_short_page_at - addr
+                if n <= 0 then n = size end
+            end
+            local out = {}
+            for i = 0, n - 1 do
+                out[i + 1] = lcpMem[addr + i] or 0xAA
+            end
+            return out
+        end
+    """)
+    rt.execute("_G.__lcp_reads = 0")
+    r_lcp = call("generate_signature", {"address": "0x150000100", "min_bytes": 8, "max_bytes": 64, "time_budget_ms": 3000})
+    lcp_reads = rt.globals()["__lcp_reads"]
+    # 1 initial targetBytes read + 3 chunks (320 KiB / 128 KiB) = 4 reads total (multi-pass would do 1 + 4*3 = 13+ reads)
+    check("generate_signature single-pass LCP selects exact shortest unique length (24) in 1 pass",
+          r_lcp.get("success") is True and r_lcp.get("byte_count") == 24 and lcp_reads <= 5,
+          (r_lcp, lcp_reads))
+
+    # Partial-page seam hit: place 28-byte duplicate across a forced short-read boundary -> must select 32
+    rt.execute("""
+        local lcpBase, lcpMem, pat = _G.__lcp_base, _G.__lcp_mem, _G.__lcp_pat
+        local seamDup = lcpBase + 0x10000 - 10
+        for i = 1, 28 do lcpMem[seamDup + i - 1] = pat[i] end
+        lcpMem[seamDup + 28] = (pat[29] ~ 0xFF)
+        _G.__lcp_short_page_at = lcpBase + 0x10000
+        _G.__lcp_reads = 0
+    """)
+    r_seam = call("generate_signature", {"address": "0x150000100", "min_bytes": 8, "max_bytes": 64, "time_budget_ms": 3000})
+    check("generate_signature single-pass LCP resolves partial-page seam duplicate to 32 bytes",
+          r_seam.get("success") is True and r_seam.get("byte_count") == 32, r_seam)
+
+    # Non-unique full 64-byte duplicate stops early and reports matches_found=2
+    rt.execute("""
+        local lcpBase, lcpMem, pat = _G.__lcp_base, _G.__lcp_mem, _G.__lcp_pat
+        _G.__lcp_short_page_at = nil
+        for i = 1, 64 do lcpMem[lcpBase + 0x500 + i - 1] = pat[i] end
+        _G.__lcp_reads = 0
+    """)
+    r_nonuniq = call("generate_signature", {"address": "0x150000100", "min_bytes": 8, "max_bytes": 64, "time_budget_ms": 3000})
+    nonuniq_reads = rt.globals()["__lcp_reads"]
+    check("generate_signature single-pass LCP stops early on full duplicate and reports non-unique",
+          r_nonuniq.get("success") is False and r_nonuniq.get("matches_found") == 2 and nonuniq_reads <= 3,
+          (r_nonuniq, nonuniq_reads))
+
+    # Restore original mocks for remaining section 8 tests
+    rt.execute("""
+        _G.readBytes = _G.__lcp_orig_rb
+        _G.enumMemoryRegions = _G.__lcp_orig_emr
+        _G.enumModules = _G.__lcp_orig_em
+    """)
 
     # 3. enum_modules pagination & truncation
     r_mods = call("enum_modules", {"max": 3, "offset": 2})
