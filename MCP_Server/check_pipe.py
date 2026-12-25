@@ -19,6 +19,7 @@ except ImportError:
 DEFAULT_PIPE_NAME = "CE_MCP_Bridge_v99"
 DEFAULT_TIMEOUT_MS, MIN_TIMEOUT_MS = 15000, 1000
 DEFAULT_MAX_REQUEST_BYTES, HARD_MAX_REQUEST_BYTES = 32 * 1024 * 1024, 100 * 1024 * 1024
+DEFAULT_PRE_AUTH_MAX_REQUEST_BYTES, MIN_PRE_AUTH_MAX_REQUEST_BYTES = 65536, 4096
 DEFAULT_MAX_LOCAL_FILE_BYTES = 16 * 1024 * 1024
 MAX_AUTH_TOKEN_BYTES = 4096
 MAX_REPEAT_COUNT = 1000
@@ -49,7 +50,14 @@ def _read_int_env(name, default, on_invalid=None):
         return default
 
 
+def _resolve_pre_auth_max_request_bytes(max_request_bytes=None, on_invalid=None):
+    cap = MAX_REQUEST_BYTES if max_request_bytes is None else max(MIN_PRE_AUTH_MAX_REQUEST_BYTES, int(max_request_bytes))
+    raw = _read_int_env("CE_MCP_PRE_AUTH_MAX_REQUEST_BYTES", DEFAULT_PRE_AUTH_MAX_REQUEST_BYTES, on_invalid=on_invalid)
+    return max(MIN_PRE_AUTH_MAX_REQUEST_BYTES, min(cap, raw))
+
+
 MAX_REQUEST_BYTES = max(65536, min(HARD_MAX_REQUEST_BYTES, _read_int_env("CE_MCP_MAX_REQUEST_BYTES", DEFAULT_MAX_REQUEST_BYTES)))
+PRE_AUTH_MAX_REQUEST_BYTES = _resolve_pre_auth_max_request_bytes(MAX_REQUEST_BYTES)
 MAX_RESPONSE_BYTES = max(1024 * 1024, _read_int_env("CE_MCP_MAX_RESPONSE_BYTES", 64 * 1024 * 1024))
 MAX_LOCAL_FILE_BYTES = max(1024 * 1024, _read_int_env("CE_MCP_MAX_LOCAL_FILE_BYTES", DEFAULT_MAX_LOCAL_FILE_BYTES))
 
@@ -283,6 +291,7 @@ class PipeClient:
         self.timeout_ms = max(1, int(timeout_ms))
         self.auth_token = auth_token if auth_token is not None else (os.getenv("CE_MCP_AUTH_TOKEN") or None)
         self.handle = self.last_connect_error = self._io_event = self._overlapped = None
+        self._conn_authenticated = False
         self._next_request_id = 0
 
     def __repr__(self):
@@ -387,6 +396,7 @@ class PipeClient:
     def connect(self, *, deadline=None, pipe_name=None, connect_wait_ms=None, missing_grace_ms=None, retry_delay_ms=50, cancel_event=None):
         """Connect using CreateFile-first deadline loop with capped exponential backoff and FILE_FLAG_OVERLAPPED."""
         self.last_connect_error = None
+        self._conn_authenticated = False
         if self.handle:
             self.close()
         target = normalize_pipe_name(self.pipe_name if pipe_name is None else pipe_name)
@@ -462,6 +472,7 @@ class PipeClient:
         return False
 
     def close(self):
+        self._conn_authenticated = False
         if self.handle:
             try:
                 win32file.CloseHandle(self.handle)
@@ -631,18 +642,71 @@ class PipeClient:
         raw = self._exchange_raw_frame(frame, deadline, max_response_bytes=max_response_bytes)
         return self._decode_response_frame(raw, expected_id)
 
+    @staticmethod
+    def _is_unauthorized_error(response):
+        err = response.get("error") if isinstance(response, dict) else None
+        return isinstance(err, dict) and err.get("code") == -32001
+
+    def _raise_rpc_error(self, response, *, auth_token=None):
+        token = self.auth_token if auth_token is None else auth_token
+        raise RuntimeError(redact_secret(f"CE error: {response['error']}", token))
+
+    def _ensure_authenticated_for_frame(
+        self,
+        frame,
+        deadline,
+        *,
+        auth_token=None,
+        max_request_bytes=None,
+        max_response_bytes=None,
+        pre_auth_max_request_bytes=None,
+    ):
+        """Run a lightweight authenticated ping handshake before sending large frames on an unauthenticated pipe."""
+        pre_auth_limit = PRE_AUTH_MAX_REQUEST_BYTES if pre_auth_max_request_bytes is None else pre_auth_max_request_bytes
+        if self._conn_authenticated or (len(frame) - 4) < pre_auth_limit:
+            return False
+        if time.monotonic() >= deadline:
+            raise TimeoutError("CE request deadline elapsed before authentication handshake")
+        self._next_request_id += 1
+        ping_id = self._next_request_id
+        ping_frame = self._encode_frame(
+            ping_id,
+            "ping",
+            {},
+            auth_token=auth_token,
+            max_request_bytes=max_request_bytes,
+        )
+        response, has_error = self._exchange_frame(
+            ping_frame,
+            ping_id,
+            deadline,
+            max_response_bytes=max_response_bytes,
+        )
+        if has_error:
+            if self._is_unauthorized_error(response):
+                self.close()
+            self._raise_rpc_error(response, auth_token=auth_token)
+        self._conn_authenticated = True
+        return True
+
     def call(self, method, params=None, timeout_ms=None):
         deadline = time.monotonic() + (self.timeout_ms if timeout_ms is None else max(1, int(timeout_ms))) / 1000.0
         self._next_request_id += 1
         expected_id = self._next_request_id
         frame = self._encode_frame(expected_id, method, params or {})
         try:
+            self._ensure_authenticated_for_frame(frame, deadline)
             response, has_error = self._exchange_frame(frame, expected_id, deadline)
         except (pywintypes.error, TimeoutError, ConnectionError):
             self.close()
             raise
         if has_error:
-            raise RuntimeError(f"CE error: {response['error']}")
+            if self._is_unauthorized_error(response):
+                self.close()
+            else:
+                self._conn_authenticated = True
+            self._raise_rpc_error(response)
+        self._conn_authenticated = True
         return response.get("result", response)
 
 

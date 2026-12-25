@@ -737,5 +737,184 @@ class ImportAndBackoffTests(unittest.TestCase):
         self.assertEqual(decoded["error"]["code"], -32000)
 
 
+class LazyPreAuthHandshakeTests(unittest.TestCase):
+    @staticmethod
+    def _decode_framed_request(frame):
+        body_len = struct.unpack("<I", frame[:4])[0]
+        body = frame[4:]
+        assert len(body) == body_len
+        return json.loads(body.decode("utf-8")), body_len
+
+    def test_pre_auth_threshold_env_parsing_and_clamping(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(check_pipe._resolve_pre_auth_max_request_bytes(1024 * 1024), 65536)
+
+        with patch.dict(os.environ, {"CE_MCP_PRE_AUTH_MAX_REQUEST_BYTES": "100"}, clear=True):
+            self.assertEqual(check_pipe._resolve_pre_auth_max_request_bytes(1024 * 1024), 4096)
+
+        with patch.dict(os.environ, {"CE_MCP_PRE_AUTH_MAX_REQUEST_BYTES": "16384"}, clear=True):
+            self.assertEqual(check_pipe._resolve_pre_auth_max_request_bytes(1024 * 1024), 16384)
+
+        with patch.dict(os.environ, {"CE_MCP_PRE_AUTH_MAX_REQUEST_BYTES": "999999999"}, clear=True):
+            self.assertEqual(check_pipe._resolve_pre_auth_max_request_bytes(131072), 131072)
+
+        invalid_calls = []
+        with patch.dict(os.environ, {"CE_MCP_PRE_AUTH_MAX_REQUEST_BYTES": "not-an-int"}, clear=True):
+            val = check_pipe._resolve_pre_auth_max_request_bytes(
+                1024 * 1024,
+                on_invalid=lambda n, v, d: invalid_calls.append((n, v, d)),
+            )
+            self.assertEqual(val, 65536)
+            self.assertEqual(invalid_calls, [("CE_MCP_PRE_AUTH_MAX_REQUEST_BYTES", "not-an-int", 65536)])
+
+    def test_conn_authenticated_resets_in_init_connect_and_close(self):
+        client = check_pipe.PipeClient("CE_MCP_auth_state", connect_wait_ms=200)
+        self.assertFalse(client._conn_authenticated)
+
+        fake_handle = object()
+        client._conn_authenticated = True
+        with patch.object(check_pipe.win32file, "CreateFile", return_value=fake_handle), \
+             patch.object(client, "_verify_pipe_server_identity", return_value=True):
+            self.assertTrue(client.connect())
+        self.assertIs(client.handle, fake_handle)
+        self.assertFalse(client._conn_authenticated)
+
+        client._conn_authenticated = True
+        with patch.object(check_pipe.win32file, "CloseHandle") as close_handle:
+            client.close()
+        close_handle.assert_called_once_with(fake_handle)
+        self.assertIsNone(client.handle)
+        self.assertFalse(client._conn_authenticated)
+
+    def test_small_request_sends_single_frame_and_avoids_handshake_on_followup_large_request(self):
+        client = check_pipe.PipeClient("CE_MCP_small_first", auth_token="tok-small")
+        client.handle = object()
+        sent = []
+
+        def fake_exchange(frame, _deadline, *, max_response_bytes=None):
+            req, body_len = self._decode_framed_request(frame)
+            sent.append((req["method"], body_len, req.get("auth_token")))
+            return json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}).encode("utf-8")
+
+        with patch.object(client, "_exchange_raw_frame", side_effect=fake_exchange):
+            res1 = client.call("status")
+            self.assertEqual(res1, {"ok": True})
+            self.assertTrue(client._conn_authenticated)
+            self.assertEqual([m for m, _, _ in sent], ["status"])
+
+            # Follow-up large request on the already authenticated connection must NOT send ping
+            res2 = client.call("evaluate_lua", {"code": "X" * 70000})
+            self.assertEqual(res2, {"ok": True})
+            self.assertEqual([m for m, _, _ in sent], ["status", "evaluate_lua"])
+            self.assertGreaterEqual(sent[1][1], check_pipe.PRE_AUTH_MAX_REQUEST_BYTES)
+
+    def test_large_request_triggers_lazy_ping_handshake_at_exact_boundary_and_above(self):
+        # 1. Exactly PRE_AUTH_MAX_REQUEST_BYTES - 1 -> no ping handshake
+        client_below = check_pipe.PipeClient("CE_MCP_below", auth_token="tok-bound")
+        client_below.handle = object()
+        limit = 8192
+        overhead = len(client_below._encode_frame(1, "evaluate_lua", {"code": ""})) - 4
+        below_code = "A" * (limit - 1 - overhead)
+        sent_below = []
+
+        def fake_exchange_below(frame, _deadline, *, max_response_bytes=None):
+            req, body_len = self._decode_framed_request(frame)
+            sent_below.append((req["method"], body_len))
+            return json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}).encode("utf-8")
+
+        with patch.object(check_pipe, "PRE_AUTH_MAX_REQUEST_BYTES", limit), \
+             patch.object(client_below, "_exchange_raw_frame", side_effect=fake_exchange_below):
+            client_below.call("evaluate_lua", {"code": below_code})
+        self.assertEqual(sent_below, [("evaluate_lua", limit - 1)])
+        self.assertTrue(client_below._conn_authenticated)
+
+        # 2. Exactly PRE_AUTH_MAX_REQUEST_BYTES -> triggers ping handshake first
+        client_exact = check_pipe.PipeClient("CE_MCP_exact", auth_token="tok-bound")
+        client_exact.handle = object()
+        exact_code = "B" * (limit - overhead)
+        sent_exact = []
+
+        def fake_exchange_exact(frame, _deadline, *, max_response_bytes=None):
+            req, body_len = self._decode_framed_request(frame)
+            sent_exact.append((req["method"], req.get("params"), req.get("auth_token"), body_len))
+            return json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}).encode("utf-8")
+
+        with patch.object(check_pipe, "PRE_AUTH_MAX_REQUEST_BYTES", limit), \
+             patch.object(client_exact, "_exchange_raw_frame", side_effect=fake_exchange_exact):
+            res = client_exact.call("evaluate_lua", {"code": exact_code})
+            self.assertEqual(res, {"ok": True})
+            self.assertTrue(client_exact._conn_authenticated)
+            # Second large request on same authenticated connection sends only 1 frame
+            client_exact.call("evaluate_lua", {"code": "C" * (limit + 500)})
+
+        self.assertEqual([m for m, _, _, _ in sent_exact], ["ping", "evaluate_lua", "evaluate_lua"])
+        self.assertEqual(sent_exact[0][1], {})
+        self.assertEqual(sent_exact[0][2], "tok-bound")
+        self.assertLess(sent_exact[0][3], limit)
+        self.assertEqual(sent_exact[1][3], limit)
+
+    def test_unauthorized_error_closes_handle_resets_auth_and_redacts_token(self):
+        secret = "synthetic-pipe-secret-xyz"
+        # 1. -32001 during ping handshake for a large frame
+        client = check_pipe.PipeClient("CE_MCP_unauth_ping", auth_token=secret)
+        fake_handle = object()
+        client.handle = fake_handle
+        sent_methods = []
+
+        def fake_unauth(frame, _deadline, *, max_response_bytes=None):
+            req, _ = self._decode_framed_request(frame)
+            sent_methods.append(req["method"])
+            return json.dumps({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "error": {"code": -32001, "message": f"Unauthorized token={secret}"},
+            }).encode("utf-8")
+
+        with patch.object(client, "_exchange_raw_frame", side_effect=fake_unauth), \
+             patch.object(check_pipe.win32file, "CloseHandle") as close_handle:
+            with self.assertRaises(RuntimeError) as ctx:
+                client.call("evaluate_lua", {"code": "X" * 70000})
+        self.assertEqual(sent_methods, ["ping"])
+        self.assertIsNone(client.handle)
+        self.assertFalse(client._conn_authenticated)
+        close_handle.assert_called_once_with(fake_handle)
+        self.assertNotIn(secret, str(ctx.exception))
+        self.assertIn("[REDACTED]", str(ctx.exception))
+
+        # 2. -32001 on a direct small request
+        client2 = check_pipe.PipeClient("CE_MCP_unauth_small", auth_token=secret)
+        fake_handle2 = object()
+        client2.handle = fake_handle2
+        with patch.object(client2, "_exchange_raw_frame", side_effect=fake_unauth), \
+             patch.object(check_pipe.win32file, "CloseHandle") as close_handle2:
+            with self.assertRaises(RuntimeError) as ctx2:
+                client2.call("status")
+        self.assertIsNone(client2.handle)
+        self.assertFalse(client2._conn_authenticated)
+        close_handle2.assert_called_once_with(fake_handle2)
+        self.assertNotIn(secret, str(ctx2.exception))
+
+        # 3. Non--32001 JSON-RPC error keeps handle open and marks connection authenticated
+        client3 = check_pipe.PipeClient("CE_MCP_other_err", auth_token=secret)
+        fake_handle3 = object()
+        client3.handle = fake_handle3
+
+        def fake_method_not_found(frame, _deadline, *, max_response_bytes=None):
+            req, _ = self._decode_framed_request(frame)
+            return json.dumps({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "error": {"code": -32601, "message": "Method not found"},
+            }).encode("utf-8")
+
+        with patch.object(client3, "_exchange_raw_frame", side_effect=fake_method_not_found), \
+             patch.object(check_pipe.win32file, "CloseHandle") as close_handle3:
+            with self.assertRaises(RuntimeError):
+                client3.call("unknown_method")
+        self.assertIs(client3.handle, fake_handle3)
+        self.assertTrue(client3._conn_authenticated)
+        close_handle3.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
