@@ -1141,6 +1141,26 @@ class CEBridgeClientLazyPreAuthTests(unittest.TestCase):
             self.assertEqual(large_res, '{"ok":true}')
             self.assertEqual([m for m, _ in sent], ["status", "evaluate_lua"])
 
+    def test_delayed_response_cannot_authenticate_another_connection(self):
+        client = server.CEBridgeClient()
+        previous = object()
+        current = object()
+        client.handle = current
+        try:
+            client._mark_authenticated_for_handle(previous)
+            self.assertFalse(client._conn_authenticated)
+            busy = Mock()
+            busy.acquire.return_value = False
+            with patch.object(client, "_lock", busy):
+                client._mark_authenticated_for_handle(current)
+            busy.acquire.assert_called_once_with(blocking=False)
+            busy.release.assert_not_called()
+            self.assertFalse(client._conn_authenticated)
+            client._mark_authenticated_for_handle(current)
+            self.assertTrue(client._conn_authenticated)
+        finally:
+            client.handle = None
+
     def test_unauthorized_error_closes_handle_resets_auth_and_redacts_token(self):
         secret = "synthetic-bridge-secret-999"
         client = server.CEBridgeClient()
