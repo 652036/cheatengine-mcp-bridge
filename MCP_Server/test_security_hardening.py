@@ -572,7 +572,7 @@ class LuaBridgeHardeningTests(unittest.TestCase):
         self.assertEqual(len(written), 1)
         self.assertEqual(json.loads(written[0])["error"]["code"], -32001)
 
-    def _boot_lua_bridge_for_worker_tests(self, **globals_override):
+    def _boot_lua_bridge_for_worker_tests(self, fixture="", **globals_override):
         rt = LuaRuntime(unpack_returned_tuples=True)
         g = rt.globals()
         worker_fn_holder = {}
@@ -598,6 +598,8 @@ class LuaBridgeHardeningTests(unittest.TestCase):
         g["createThread"] = capture_thread
         lua_src = (Path(MCP_SERVER_DIR) / "ce_mcp_bridge.lua").read_text(encoding="utf-8")
         lua_src += "\n_G.__TEST_WATCHDOG = idleWatchdogTick\n"
+        if fixture:
+            lua_src += "\n" + fixture + "\n"
         rt.execute(lua_src)
         return rt, g, worker_fn_holder, logs, sleeps, now
 
@@ -927,6 +929,357 @@ class LuaBridgeHardeningTests(unittest.TestCase):
         now2["tick"] = 61000
         watchdog2()
         self.assertEqual(kicks2["count"], 1)
+
+    def test_lua_pipe_worker_end_to_end_lazy_ping_handshake_for_ce_client_and_pipe_client(self):
+        import queue
+        import threading
+
+        # Stub commandHandlers.write_memory and evaluate_lua in Lua chunk scope so they succeed cleanly without a live CE target.
+        rt, g, worker_fn_holder, _logs, _sleeps, _now = self._boot_lua_bridge_for_worker_tests(
+            fixture="""
+                commandHandlers.write_memory = function(params)
+                    return { success = true, written = #(params.bytes or {}) }
+                end
+                commandHandlers.evaluate_lua = function(params)
+                    return { success = true, code_len = #(params.code or "") }
+                end
+            """
+        )
+
+        conn_queue = queue.Queue()
+        worker_errors = []
+        observed_connections = []
+        thread_obj = types.SimpleNamespace(Terminated=False, synchronize=lambda cb: cb())
+
+        def make_pipe(*_args):
+            item = conn_queue.get(timeout=5.0)
+            if item is None:
+                thread_obj.Terminated = True
+                return None
+            req_q, resp_q, conn_log = item
+            observed_connections.append(conn_log)
+
+            class QueuePipe:
+                Connected = True
+
+                def acceptConnection(self):
+                    pass
+
+                def readBytes(self, _n):
+                    frame = req_q.get(timeout=5.0)
+                    if frame is None:
+                        self.Connected = False
+                        return None
+                    self._pending_body = frame
+                    b = struct.pack("<I", len(frame))
+                    return rt.table_from([b[0], b[1], b[2], b[3]])
+
+                def readString(self, _n):
+                    conn_log["read_string_lengths"].append(len(self._pending_body))
+                    return self._pending_body.decode("utf-8")
+
+                def writeBytes(self, _b):
+                    return 4
+
+                def writeString(self, s):
+                    resp_q.put(s.encode("utf-8"))
+                    return len(s)
+
+                def disconnect(self):
+                    self.Connected = False
+                    conn_log["disconnected"] = True
+
+                def destroy(self):
+                    pass
+
+            return QueuePipe()
+
+        g["createPipe"] = make_pipe
+
+        def run_worker():
+            try:
+                worker_fn_holder["fn"](thread_obj)
+            except Exception as exc:
+                worker_errors.append(exc)
+
+        worker_thread = threading.Thread(target=run_worker, daemon=True)
+        worker_thread.start()
+
+        def open_session():
+            req_q = queue.Queue()
+            resp_q = queue.Queue()
+            conn_log = {"read_string_lengths": [], "disconnected": False}
+            conn_queue.put((req_q, resp_q, conn_log))
+            return req_q, resp_q, conn_log
+
+        try:
+            # 1. CEBridgeClient: fresh 131,217-byte write_memory + second large call + post-idle 70,135-byte evaluate_lua
+            ce_client = server.CEBridgeClient()
+            sessions = []
+
+            def fake_connect(*_args, **_kwargs):
+                req_q, resp_q, conn_log = open_session()
+                handle = (req_q, resp_q, conn_log)
+                sessions.append(handle)
+                ce_client.handle = handle
+                ce_client._conn_authenticated = False
+                return True
+
+            def fake_close_handle(handle):
+                if isinstance(handle, tuple) and len(handle) == 3:
+                    handle[0].put(None)
+
+            def fake_exchange_raw(frame, _deadline, *, max_response_bytes=None):
+                req_q, resp_q, _ = ce_client.handle
+                req_q.put(frame[4:])
+                return resp_q.get(timeout=5.0)
+
+            large_write_bytes = [0x90] * 32768
+            large_lua_code = "--" + ("A" * 70000)
+
+            with patch.object(server, "CE_AUTH_TOKEN", "synthetic-secret"), \
+                 patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+                 patch.object(ce_client, "connect", side_effect=fake_connect), \
+                 patch.object(ce_client, "_exchange_raw_frame", side_effect=fake_exchange_raw), \
+                 patch.object(check_pipe.win32file, "CloseHandle", side_effect=fake_close_handle):
+                # Fresh connection: 131,217+ byte write_memory succeeds via lazy ping handshake
+                write_res = ce_client.send_command("write_memory", {"address": "0x401000", "bytes": large_write_bytes})
+                self.assertTrue(write_res["success"])
+                self.assertEqual(write_res["written"], 32768)
+                self.assertTrue(ce_client._conn_authenticated)
+                # Connection 0 saw [small ping, large write_memory]
+                self.assertEqual(len(sessions[0][2]["read_string_lengths"]), 2)
+                self.assertLess(sessions[0][2]["read_string_lengths"][0], 65536)
+                self.assertGreaterEqual(sessions[0][2]["read_string_lengths"][1], 131072)
+
+                # Second large call on same authenticated connection does NOT repeat ping
+                eval_res1 = ce_client.send_command("evaluate_lua", {"code": large_lua_code})
+                self.assertTrue(eval_res1["success"])
+                self.assertEqual(eval_res1["code_len"], len(large_lua_code))
+                self.assertEqual(len(sessions[0][2]["read_string_lengths"]), 3)
+
+                # Simulate 30s idle disconnect -> handle closed, _conn_authenticated reset
+                ce_client.close()
+                self.assertIsNone(ce_client.handle)
+                self.assertFalse(ce_client._conn_authenticated)
+
+                # Post-idle 70,000+ byte evaluate_lua reconnects, handshakes lazily, and succeeds
+                eval_res2 = ce_client.send_command("evaluate_lua", {"code": large_lua_code})
+                self.assertTrue(eval_res2["success"])
+                self.assertEqual(eval_res2["code_len"], len(large_lua_code))
+                self.assertEqual(len(sessions), 2)
+                self.assertEqual(len(sessions[1][2]["read_string_lengths"]), 2)
+                self.assertLess(sessions[1][2]["read_string_lengths"][0], 65536)
+                self.assertGreaterEqual(sessions[1][2]["read_string_lengths"][1], 70000)
+
+                ce_client.close()
+
+            # 2. PipeClient: fresh 70,000+ byte evaluate_lua succeeds via lazy ping handshake
+            pipe_client = check_pipe.PipeClient("CE_MCP_e2e_pipe", auth_token="synthetic-secret")
+            req_q, resp_q, conn_log = open_session()
+            pipe_client.handle = (req_q, resp_q, conn_log)
+
+            def fake_pipe_exchange_raw(frame, _deadline, *, max_response_bytes=None):
+                req_q.put(frame[4:])
+                return resp_q.get(timeout=5.0)
+
+            with patch.object(pipe_client, "_exchange_raw_frame", side_effect=fake_pipe_exchange_raw), \
+                 patch.object(check_pipe.win32file, "CloseHandle", side_effect=fake_close_handle):
+                pipe_res = pipe_client.call("evaluate_lua", {"code": large_lua_code})
+                self.assertTrue(pipe_res["success"])
+                self.assertEqual(pipe_res["code_len"], len(large_lua_code))
+                self.assertTrue(pipe_client._conn_authenticated)
+                self.assertEqual(len(conn_log["read_string_lengths"]), 2)
+                self.assertLess(conn_log["read_string_lengths"][0], 65536)
+                self.assertGreaterEqual(conn_log["read_string_lengths"][1], 70000)
+                pipe_client.close()
+
+            # 3. Direct unauthenticated oversized frame is STILL rejected by Lua without readString
+            req_q_bad, resp_q_bad, conn_log_bad = open_session()
+            oversized_raw = json.dumps({
+                "jsonrpc": "2.0", "id": 1, "method": "evaluate_lua",
+                "params": {"code": large_lua_code}, "auth_token": "synthetic-secret",
+            }).encode("utf-8")
+            self.assertGreaterEqual(len(oversized_raw), 65536)
+            req_q_bad.put(oversized_raw)
+            err_resp = json.loads(resp_q_bad.get(timeout=5.0).decode("utf-8"))
+            self.assertEqual(err_resp["error"]["code"], -32001)
+            self.assertEqual(conn_log_bad["read_string_lengths"], [])
+        finally:
+            conn_queue.put(None)
+            worker_thread.join(timeout=5.0)
+
+        self.assertEqual(worker_errors, [])
+
+
+class CEBridgeClientLazyPreAuthTests(unittest.TestCase):
+    @staticmethod
+    def _decode_frame(frame):
+        body_len = struct.unpack("<I", frame[:4])[0]
+        return json.loads(frame[4:].decode("utf-8")), body_len
+
+    def test_small_request_raw_and_non_raw_sends_single_frame_without_handshake(self):
+        client = server.CEBridgeClient()
+        client.handle = object()
+        sent = []
+
+        def fake_exchange(frame, _deadline, *, max_response_bytes=None):
+            req, body_len = self._decode_frame(frame)
+            sent.append((req["method"], body_len))
+            return f'{{"jsonrpc":"2.0","id":{req["id"]},"result":{{"ok":true}}}}'.encode("utf-8")
+
+        with patch.object(server, "CE_AUTH_TOKEN", "tok-small"), \
+             patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "_exchange_raw_frame", side_effect=fake_exchange):
+            raw_res = client.send_command("status", raw=True)
+            self.assertEqual(raw_res, '{"ok":true}')
+            self.assertTrue(client._conn_authenticated)
+            self.assertEqual([m for m, _ in sent], ["status"])
+
+            # Subsequent large request reuses authenticated connection with no extra ping
+            large_res = client.send_command("evaluate_lua", {"code": "X" * 70000}, raw=True)
+            self.assertEqual(large_res, '{"ok":true}')
+            self.assertEqual([m for m, _ in sent], ["status", "evaluate_lua"])
+
+    def test_delayed_response_cannot_authenticate_another_connection(self):
+        client = server.CEBridgeClient()
+        previous = object()
+        current = object()
+        client.handle = current
+        try:
+            client._mark_authenticated_for_handle(previous)
+            self.assertFalse(client._conn_authenticated)
+            busy = Mock()
+            busy.acquire.return_value = False
+            with patch.object(client, "_lock", busy):
+                client._mark_authenticated_for_handle(current)
+            busy.acquire.assert_called_once_with(blocking=False)
+            busy.release.assert_not_called()
+            self.assertFalse(client._conn_authenticated)
+            client._mark_authenticated_for_handle(current)
+            self.assertTrue(client._conn_authenticated)
+        finally:
+            client.handle = None
+
+    def test_unauthorized_error_closes_handle_resets_auth_and_redacts_token(self):
+        secret = "synthetic-bridge-secret-999"
+        client = server.CEBridgeClient()
+        handles = []
+
+        def fake_connect(*_args, **_kwargs):
+            h = object()
+            handles.append(h)
+            client.handle = h
+            client._conn_authenticated = False
+            return True
+
+        sent_methods = []
+        mode = {"unauth": True}
+
+        def fake_exchange(frame, _deadline, *, max_response_bytes=None):
+            req, _ = self._decode_frame(frame)
+            sent_methods.append(req["method"])
+            if mode["unauth"]:
+                return json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": {
+                        "code": -32001,
+                        "message": f"Unauthorized: bad token {secret}",
+                        "data": {"context": [{secret: f"token={secret}", "attempt": 1}]},
+                    },
+                }).encode("utf-8")
+            return json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}).encode("utf-8")
+
+        with patch.object(server, "CE_AUTH_TOKEN", secret), \
+             patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "connect", side_effect=fake_connect), \
+             patch.object(client, "_exchange_raw_frame", side_effect=fake_exchange), \
+             patch.object(check_pipe.win32file, "CloseHandle") as close_handle:
+            # 1. -32001 on small request closes handle and resets auth state
+            with self.assertRaises(server.CEBridgeError) as ctx1:
+                client.send_command("status")
+            self.assertEqual(ctx1.exception.error_code, -32001)
+            self.assertNotIn(secret, str(ctx1.exception))
+            self.assertEqual(
+                ctx1.exception.error_data,
+                {"context": [{"[REDACTED]": "token=[REDACTED]", "attempt": 1}]},
+            )
+            self.assertIn("[REDACTED]", str(ctx1.exception))
+            self.assertIsNone(client.handle)
+            self.assertFalse(client._conn_authenticated)
+            close_handle.assert_called_once_with(handles[0])
+
+            # 2. -32001 on lazy ping handshake before large request closes handle and does not send payload
+            sent_methods.clear()
+            with self.assertRaises(server.CEBridgeError) as ctx2:
+                client.send_command("evaluate_lua", {"code": "Y" * 70000})
+            self.assertEqual(ctx2.exception.error_code, -32001)
+            self.assertNotIn(secret, str(ctx2.exception))
+            self.assertNotIn(secret, repr(ctx2.exception.error_data))
+            self.assertEqual(sent_methods, ["ping"])
+            self.assertIsNone(client.handle)
+            self.assertFalse(client._conn_authenticated)
+            self.assertEqual(close_handle.call_count, 2)
+
+            # 3. Subsequent call reconnects on a fresh handle and succeeds
+            mode["unauth"] = False
+            sent_methods.clear()
+            res = client.send_command("evaluate_lua", {"code": "Z" * 70000})
+            self.assertEqual(res, {"ok": True})
+            self.assertEqual(sent_methods, ["ping", "evaluate_lua"])
+            self.assertIs(client.handle, handles[2])
+            self.assertTrue(client._conn_authenticated)
+
+    def test_non_replay_safe_retries_on_ping_drop_but_not_after_payload_sent(self):
+        client = server.CEBridgeClient()
+        connect_count = {"n": 0}
+
+        def fake_connect(*_args, **_kwargs):
+            connect_count["n"] += 1
+            client.handle = object()
+            client._conn_authenticated = False
+            return True
+
+        # 1. Transport drop during ping handshake -> safe to retry non-replay-safe write_memory
+        calls = []
+
+        def drop_on_first_ping(frame, _deadline, *, max_response_bytes=None):
+            req, _ = self._decode_frame(frame)
+            calls.append(req["method"])
+            if len(calls) == 1:
+                raise ConnectionError("stale pipe closed before ping")
+            return json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}).encode("utf-8")
+
+        with patch.object(server, "CE_AUTH_TOKEN", "tok-retry"), \
+             patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "connect", side_effect=fake_connect), \
+             patch.object(client, "_exchange_raw_frame", side_effect=drop_on_first_ping):
+            res = client.send_command("write_memory", {"address": "0x401000", "bytes": [0x90] * 32768})
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(calls, ["ping", "ping", "write_memory"])
+        self.assertEqual(connect_count["n"], 2)
+
+        # 2. Transport drop AFTER write_memory frame is written -> must NOT retry
+        client.close()
+        calls.clear()
+
+        def drop_on_write_memory(frame, _deadline, *, max_response_bytes=None):
+            req, _ = self._decode_frame(frame)
+            calls.append(req["method"])
+            if req["method"] == "write_memory":
+                raise ConnectionError("pipe closed mid-response")
+            return json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}).encode("utf-8")
+
+        with patch.object(server, "CE_AUTH_TOKEN", "tok-retry"), \
+             patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+             patch.object(client, "connect", side_effect=fake_connect), \
+             patch.object(client, "_exchange_raw_frame", side_effect=drop_on_write_memory):
+            with self.assertRaisesRegex(ConnectionError, "may have reached CE"):
+                client.send_command("write_memory", {"address": "0x401000", "bytes": [0x90] * 32768})
+        self.assertEqual(calls, ["ping", "write_memory"])
+        self.assertIsNone(client.handle)
+        self.assertFalse(client._conn_authenticated)
 
 
 if __name__ == "__main__":

@@ -204,6 +204,10 @@ CE_CONNECT_RETRIES = max(1, _read_int_env("CE_MCP_CONNECT_RETRIES", 3))
 CE_CONNECT_RETRY_DELAY_MS = max(0, _read_int_env("CE_MCP_CONNECT_RETRY_DELAY_MS", 250))
 MAX_SCAN_BUDGET = min(max(1, _read_int_env("CE_MCP_MAX_SCAN_BUDGET", 200000)), 200000)
 MAX_REQUEST_BYTES, MAX_WRITE_MEMORY_BYTES, MAX_WRITE_STRING_BYTES = _pipe.MAX_REQUEST_BYTES, 65536, 65536
+PRE_AUTH_MAX_REQUEST_BYTES = _pipe._resolve_pre_auth_max_request_bytes(
+    MAX_REQUEST_BYTES,
+    on_invalid=lambda n, v, d: debug_log(f"Invalid integer for {n}: {v!r}. Falling back to {d}."),
+)
 MAX_POINTER_CHAIN_DEPTH, MAX_BP_STACK_DEPTH, MAX_BP_CONDITIONS = 64, 64, 32
 MAX_RESPONSE_BYTES = max(1024 * 1024, _read_int_env("CE_MCP_MAX_RESPONSE_BYTES", 64 * 1024 * 1024))
 MAX_LOCAL_FILE_BYTES = max(1024 * 1024, _read_int_env("CE_MCP_MAX_LOCAL_FILE_BYTES", 16 * 1024 * 1024))
@@ -533,6 +537,39 @@ class CEBridgeClient(_pipe.PipeClient):
                 self._idle_deadline = None
         super().close()
 
+    def _raise_rpc_error(self, response, *, auth_token=None):
+        token = CE_AUTH_TOKEN if auth_token is None else auth_token
+        err_obj = _pipe.redact_rpc_error(response["error"], token)
+        if isinstance(err_obj, dict):
+            raise CEBridgeError(
+                str(err_obj.get("message", "Unknown CE error")),
+                error_code=err_obj.get("code"),
+                error_data=err_obj.get("data"),
+            )
+        raise CEBridgeError(str(err_obj))
+
+    def _mark_authenticated_for_handle(self, used_handle):
+        # Decode runs outside the pipe lock. A newer connection may now own it.
+        # If busy, leave the connection unmarked instead of waiting on another call.
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if used_handle is not None and self.handle is used_handle:
+                self._conn_authenticated = True
+        finally:
+            self._lock.release()
+
+    def _close_if_same_handle(self, used_handle, deadline):
+        wait_s = max(0.05, min(1.0, deadline - time.monotonic()))
+        if self._lock.acquire(timeout=wait_s):
+            try:
+                if self.handle is used_handle and self.handle is not None:
+                    self.close()
+                elif self.handle is None:
+                    self._conn_authenticated = False
+            finally:
+                self._lock.release()
+
     def send_command(self, method, params=None, timeout_ms=None, max_retries=2, raw=False):
         """Send command to CE Bridge with one shared deadline and replay-safety guarantees."""
         attempts = max(1, int(max_retries))
@@ -559,6 +596,16 @@ class CEBridgeClient(_pipe.PipeClient):
                     request_id, may_have_been_sent = self._next_request_id, False
                     try:
                         frame = self._encode_frame(request_id, method, request_params, auth_token=CE_AUTH_TOKEN, max_request_bytes=MAX_REQUEST_BYTES)
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"CE request deadline elapsed ({budget_ms} ms)")
+                        self._ensure_authenticated_for_frame(
+                            frame,
+                            deadline,
+                            auth_token=CE_AUTH_TOKEN,
+                            max_request_bytes=MAX_REQUEST_BYTES,
+                            max_response_bytes=MAX_RESPONSE_BYTES,
+                            pre_auth_max_request_bytes=PRE_AUTH_MAX_REQUEST_BYTES,
+                        )
                         if time.monotonic() >= deadline:
                             raise TimeoutError(f"CE request deadline elapsed ({budget_ms} ms)")
                         may_have_been_sent = True
@@ -598,16 +645,15 @@ class CEBridgeClient(_pipe.PipeClient):
                     raise
 
         if raw_result is not None:
+            self._mark_authenticated_for_handle(used_handle)
             return raw_result
         if has_error:
-            err_obj = response["error"]
-            if isinstance(err_obj, dict):
-                raise CEBridgeError(
-                    str(err_obj.get("message", "Unknown CE error")),
-                    error_code=err_obj.get("code"),
-                    error_data=err_obj.get("data"),
-                )
-            raise CEBridgeError(str(err_obj))
+            if self._is_unauthorized_error(response):
+                self._close_if_same_handle(used_handle, deadline)
+            else:
+                self._mark_authenticated_for_handle(used_handle)
+            self._raise_rpc_error(response, auth_token=CE_AUTH_TOKEN)
+        self._mark_authenticated_for_handle(used_handle)
         result_val = response["result"] if "result" in response else response
         return _ENCODE_JSON(result_val) if raw else result_val
 
