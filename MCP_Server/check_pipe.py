@@ -70,6 +70,19 @@ def redact_secret(text, secret):
     return s
 
 
+def redact_rpc_error(value, secret):
+    """Scrub JSON error fields before formatting or exposing structured details."""
+    if not secret:
+        return value
+    if isinstance(value, str):
+        return redact_secret(value, secret)
+    if isinstance(value, dict):
+        return {redact_secret(k, secret): redact_rpc_error(v, secret) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_rpc_error(v, secret) for v in value]
+    return value
+
+
 def normalize_pipe_name(name=None):
     """Validate and resolve explicit pipe name, CE_MCP_PIPE_NAME fallback, or default local pipe path."""
     if name is not None and not isinstance(name, str):
@@ -649,7 +662,8 @@ class PipeClient:
 
     def _raise_rpc_error(self, response, *, auth_token=None):
         token = self.auth_token if auth_token is None else auth_token
-        raise RuntimeError(redact_secret(f"CE error: {response['error']}", token))
+        detail = redact_rpc_error(response["error"], token)
+        raise RuntimeError(f"CE error: {detail}")
 
     def _ensure_authenticated_for_frame(
         self,

@@ -539,18 +539,25 @@ class CEBridgeClient(_pipe.PipeClient):
 
     def _raise_rpc_error(self, response, *, auth_token=None):
         token = CE_AUTH_TOKEN if auth_token is None else auth_token
-        err_obj = response["error"]
+        err_obj = _pipe.redact_rpc_error(response["error"], token)
         if isinstance(err_obj, dict):
             raise CEBridgeError(
-                _pipe.redact_secret(str(err_obj.get("message", "Unknown CE error")), token),
+                str(err_obj.get("message", "Unknown CE error")),
                 error_code=err_obj.get("code"),
                 error_data=err_obj.get("data"),
             )
-        raise CEBridgeError(_pipe.redact_secret(str(err_obj), token))
+        raise CEBridgeError(str(err_obj))
 
     def _mark_authenticated_for_handle(self, used_handle):
-        if used_handle is not None and self.handle is used_handle:
-            self._conn_authenticated = True
+        # Decode runs outside the pipe lock. A newer connection may now own it.
+        # If busy, leave the connection unmarked instead of waiting on another call.
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if used_handle is not None and self.handle is used_handle:
+                self._conn_authenticated = True
+        finally:
+            self._lock.release()
 
     def _close_if_same_handle(self, used_handle, deadline):
         wait_s = max(0.05, min(1.0, deadline - time.monotonic()))

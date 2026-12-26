@@ -1163,7 +1163,11 @@ class CEBridgeClientLazyPreAuthTests(unittest.TestCase):
                 return json.dumps({
                     "jsonrpc": "2.0",
                     "id": req["id"],
-                    "error": {"code": -32001, "message": f"Unauthorized: bad token {secret}"},
+                    "error": {
+                        "code": -32001,
+                        "message": f"Unauthorized: bad token {secret}",
+                        "data": {"context": [{secret: f"token={secret}", "attempt": 1}]},
+                    },
                 }).encode("utf-8")
             return json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}).encode("utf-8")
 
@@ -1177,6 +1181,10 @@ class CEBridgeClientLazyPreAuthTests(unittest.TestCase):
                 client.send_command("status")
             self.assertEqual(ctx1.exception.error_code, -32001)
             self.assertNotIn(secret, str(ctx1.exception))
+            self.assertEqual(
+                ctx1.exception.error_data,
+                {"context": [{"[REDACTED]": "token=[REDACTED]", "attempt": 1}]},
+            )
             self.assertIn("[REDACTED]", str(ctx1.exception))
             self.assertIsNone(client.handle)
             self.assertFalse(client._conn_authenticated)
@@ -1187,6 +1195,8 @@ class CEBridgeClientLazyPreAuthTests(unittest.TestCase):
             with self.assertRaises(server.CEBridgeError) as ctx2:
                 client.send_command("evaluate_lua", {"code": "Y" * 70000})
             self.assertEqual(ctx2.exception.error_code, -32001)
+            self.assertNotIn(secret, str(ctx2.exception))
+            self.assertNotIn(secret, repr(ctx2.exception.error_data))
             self.assertEqual(sent_methods, ["ping"])
             self.assertIsNone(client.handle)
             self.assertFalse(client._conn_authenticated)
