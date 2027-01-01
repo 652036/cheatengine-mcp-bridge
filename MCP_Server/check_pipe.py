@@ -655,10 +655,17 @@ class PipeClient:
         raw = self._exchange_raw_frame(frame, deadline, max_response_bytes=max_response_bytes)
         return self._decode_response_frame(raw, expected_id)
 
+    _MALFORMED_REQUEST_ERROR_CODES = frozenset((-32700, -32600))
+
     @staticmethod
     def _is_unauthorized_error(response):
         err = response.get("error") if isinstance(response, dict) else None
         return isinstance(err, dict) and err.get("code") == -32001
+
+    @classmethod
+    def _is_malformed_request_error(cls, response):
+        err = response.get("error") if isinstance(response, dict) else None
+        return isinstance(err, dict) and err.get("code") in cls._MALFORMED_REQUEST_ERROR_CODES
 
     def _raise_rpc_error(self, response, *, auth_token=None):
         token = self.auth_token if auth_token is None else auth_token
@@ -717,7 +724,7 @@ class PipeClient:
         if has_error:
             if self._is_unauthorized_error(response):
                 self.close()
-            else:
+            elif not self._is_malformed_request_error(response):
                 self._conn_authenticated = True
             self._raise_rpc_error(response)
         self._conn_authenticated = True

@@ -1281,6 +1281,114 @@ class CEBridgeClientLazyPreAuthTests(unittest.TestCase):
         self.assertIsNone(client.handle)
         self.assertFalse(client._conn_authenticated)
 
+    def test_malformed_request_errors_keep_pipe_open_and_unauthenticated_on_cold_connections(self):
+        large_lua = "X" * 70000
+
+        for error_code in (-32600, -32700):
+            # 1. CEBridgeClient (both raw=False and raw=True)
+            for raw in (False, True):
+                with self.subTest(client="CEBridgeClient", error_code=error_code, raw=raw):
+                    client = server.CEBridgeClient()
+                    handle = object()
+                    client.handle = handle
+                    sent_methods = []
+                    first = {"fail": True}
+
+                    def fake_ce_exchange(frame, _deadline, *, max_response_bytes=None):
+                        req, _ = self._decode_frame(frame)
+                        sent_methods.append(req["method"])
+                        if first["fail"]:
+                            first["fail"] = False
+                            return json.dumps({
+                                "jsonrpc": "2.0",
+                                "id": req["id"],
+                                "error": {"code": error_code, "message": "Malformed request"},
+                            }).encode("utf-8")
+                        return json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "result": {"ok": True},
+                        }).encode("utf-8")
+
+                    with patch.object(server, "CE_AUTH_TOKEN", "tok-malformed"), \
+                         patch.object(server, "CE_IDLE_DISCONNECT_MS", -1), \
+                         patch.object(client, "_exchange_raw_frame", side_effect=fake_ce_exchange), \
+                         patch.object(check_pipe.win32file, "CloseHandle") as close_handle:
+                        with self.assertRaises(server.CEBridgeError) as ctx:
+                            client.send_command("status", raw=raw)
+                        self.assertEqual(ctx.exception.error_code, error_code)
+                        self.assertIs(client.handle, handle)
+                        self.assertFalse(client._conn_authenticated)
+                        close_handle.assert_not_called()
+
+                        # Subsequent large frame triggers lazy ping handshake on the same open handle
+                        res = client.send_command("evaluate_lua", {"code": large_lua}, raw=raw)
+                        self.assertEqual(res, '{"ok":true}' if raw else {"ok": True})
+                        self.assertEqual(sent_methods, ["status", "ping", "evaluate_lua"])
+                        self.assertIs(client.handle, handle)
+                        self.assertTrue(client._conn_authenticated)
+
+            # 2. PipeClient
+            with self.subTest(client="PipeClient", error_code=error_code):
+                pclient = check_pipe.PipeClient("CE_MCP_test_malformed", auth_token="tok-malformed")
+                handle = object()
+                pclient.handle = handle
+                sent_methods = []
+                first = {"fail": True}
+
+                def fake_pipe_exchange(frame, _deadline, *, max_response_bytes=None):
+                    req, _ = self._decode_frame(frame)
+                    sent_methods.append(req["method"])
+                    if first["fail"]:
+                        first["fail"] = False
+                        return json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": req["id"],
+                            "error": {"code": error_code, "message": "Malformed request"},
+                        }).encode("utf-8")
+                    return json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {"ok": True},
+                    }).encode("utf-8")
+
+                with patch.object(pclient, "_exchange_raw_frame", side_effect=fake_pipe_exchange), \
+                     patch.object(check_pipe.win32file, "CloseHandle") as close_handle:
+                    with self.assertRaisesRegex(RuntimeError, str(error_code)):
+                        pclient.call("status")
+                    self.assertIs(pclient.handle, handle)
+                    self.assertFalse(pclient._conn_authenticated)
+                    close_handle.assert_not_called()
+
+                    res = pclient.call("evaluate_lua", {"code": large_lua})
+                    self.assertEqual(res, {"ok": True})
+                    self.assertEqual(sent_methods, ["status", "ping", "evaluate_lua"])
+                    self.assertIs(pclient.handle, handle)
+                    self.assertTrue(pclient._conn_authenticated)
+
+        # 3. Other non--32001 RPC errors (e.g. -32601) still mark connection authenticated
+        pclient_ok = check_pipe.PipeClient("CE_MCP_test_other_err", auth_token="tok-other")
+        pclient_ok.handle = object()
+        sent_other = []
+
+        def fake_method_not_found(frame, _deadline, *, max_response_bytes=None):
+            req, _ = self._decode_frame(frame)
+            sent_other.append(req["method"])
+            if req["method"] == "no_such_method":
+                return json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": req["id"],
+                    "error": {"code": -32601, "message": "Method not found"},
+                }).encode("utf-8")
+            return json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"ok": True}}).encode("utf-8")
+
+        with patch.object(pclient_ok, "_exchange_raw_frame", side_effect=fake_method_not_found):
+            with self.assertRaisesRegex(RuntimeError, "-32601"):
+                pclient_ok.call("no_such_method")
+            self.assertTrue(pclient_ok._conn_authenticated)
+            self.assertEqual(pclient_ok.call("evaluate_lua", {"code": large_lua}), {"ok": True})
+            self.assertEqual(sent_other, ["no_such_method", "evaluate_lua"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

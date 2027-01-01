@@ -98,6 +98,10 @@ try:
     win32file, win32pipe, win32con = _pipe.win32file, _pipe.win32pipe, _pipe.win32con
     win32event, win32api, pywintypes = _pipe.win32event, _pipe.win32api, _pipe.pywintypes
     from mcp.server.fastmcp import FastMCP
+    try:
+        from mcp.types import ToolAnnotations
+    except ImportError:
+        ToolAnnotations = None
     from pydantic import Field, StrictInt
 
     if sys.platform == "win32":
@@ -650,7 +654,7 @@ class CEBridgeClient(_pipe.PipeClient):
         if has_error:
             if self._is_unauthorized_error(response):
                 self._close_if_same_handle(used_handle, deadline)
-            else:
+            elif not self._is_malformed_request_error(response):
                 self._mark_authenticated_for_handle(used_handle)
             self._raise_rpc_error(response, auth_token=CE_AUTH_TOKEN)
         self._mark_authenticated_for_handle(used_handle)
@@ -662,7 +666,49 @@ ce_client = CEBridgeClient()
 mcp = FastMCP(MCP_SERVER_NAME)
 
 
-def threaded_tool():
+def _tool_annotations(
+    *,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool = False,
+) -> dict[str, bool]:
+    return {
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    }
+
+
+_ANN_READ_ONLY = _tool_annotations(read_only=True, destructive=False, idempotent=True, open_world=False)
+_ANN_WRITE_MEMORY = _tool_annotations(read_only=False, destructive=True, idempotent=True, open_world=False)
+_ANN_DESTRUCTIVE_EXEC = _tool_annotations(read_only=False, destructive=True, idempotent=False, open_world=False)
+_ANN_DESTRUCTIVE_OPEN_EXEC = _tool_annotations(read_only=False, destructive=True, idempotent=False, open_world=True)
+_ANN_STATEFUL_IDEMPOTENT = _tool_annotations(read_only=False, destructive=False, idempotent=True, open_world=False)
+_ANN_STATEFUL_MUTATING = _tool_annotations(read_only=False, destructive=False, idempotent=False, open_world=False)
+
+
+def _build_tool_annotations(annotations):
+    if annotations is None or ToolAnnotations is None:
+        return None
+    if isinstance(annotations, ToolAnnotations):
+        return annotations
+    if isinstance(annotations, dict):
+        return ToolAnnotations(**annotations)
+    return annotations
+
+
+def _add_tool_accepts_annotations(add_tool_fn) -> bool:
+    try:
+        sig = inspect.signature(add_tool_fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    return "annotations" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def threaded_tool(annotations=None):
     """Run blocking Win32 pipe I/O off FastMCP's event loop with cooperative FIFO queuing."""
     def register(fn):
         @wraps(fn)
@@ -675,7 +721,11 @@ def threaded_tool():
             elif fn.__name__ in ("set_breakpoint", "set_data_breakpoint"):
                 lock_timeout_ms = CE_BREAKPOINT_TIMEOUT_MS
             return await ce_client.run_serialized_async(partial(fn, *args, **kwargs), lock_timeout_ms=lock_timeout_ms)
-        mcp.add_tool(run)
+        tool_annotations = _build_tool_annotations(annotations)
+        if tool_annotations is not None and _add_tool_accepts_annotations(mcp.add_tool):
+            mcp.add_tool(run, annotations=tool_annotations)
+        else:
+            mcp.add_tool(run)
         return fn
     return register
 
@@ -684,7 +734,7 @@ def _p(name: str, typ: Any, desc: str, default: Any = _EMPTY, bounds: Any = None
     return (name, typ, default, bounds, omit_falsy, desc, field_kw or {})
 
 
-def _reg_simple(name: str, doc: str, specs=(), *, max_retries: int | None = None, timeout_clamp: tuple[int, int] | None = None):
+def _reg_simple(name: str, doc: str, specs=(), *, max_retries: int | None = None, timeout_clamp: tuple[int, int] | None = None, annotations=None):
     """Register a forwarding/validating MCP tool with exact Python signature & FastMCP JSON Schema."""
     send_kw = {"raw": True} if max_retries is None else {"max_retries": max_retries, "raw": True}
     if not specs:
@@ -747,7 +797,7 @@ def _reg_simple(name: str, doc: str, specs=(), *, max_retries: int | None = None
     tool_fn.__doc__ = doc
     tool_fn.__annotations__ = ann
     tool_fn.__signature__ = inspect.Signature(sig_params, return_annotation=str)
-    globals()[name] = threaded_tool()(tool_fn)
+    globals()[name] = threaded_tool(annotations=annotations)(tool_fn)
 
 
 # --- DECLARATIVE FORWARDING & VALIDATING TOOLS (35 tools) ---
@@ -756,7 +806,7 @@ for _name, _doc, _specs, _kw in (
         "get_process_info",
         "Get current process ID, name, modules count and architecture. Set refresh_symbols=True only to reload symbols.",
         (_p("refresh_symbols", bool, "Reinitialize CE symbol handler before querying process info.", False, bool),),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "enum_modules",
@@ -765,7 +815,7 @@ for _name, _doc, _specs, _kw in (
             _p("max", int, "Maximum number of modules to return.", 200, (1, 2000)),
             _p("offset", int, "Zero-based starting module index for pagination.", 0, (0, None)),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "get_thread_list",
@@ -774,13 +824,13 @@ for _name, _doc, _specs, _kw in (
             _p("max", int, "Maximum number of threads to return.", 200, (1, 2000)),
             _p("offset", int, "Zero-based starting thread index for pagination.", 0, (0, None)),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "get_symbol_address",
         "Resolve a symbol name (e.g., 'Engine.GameEngine') to an address.",
         (_p("symbol", str, "Symbol or module expression to resolve (e.g. 'game.exe+0x1000')."),),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "get_address_info",
@@ -791,13 +841,13 @@ for _name, _doc, _specs, _kw in (
             _p("include_symbols", bool, "Include debug/export symbol resolution.", True),
             _p("include_sections", bool, "Include PE section names.", False),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "get_rtti_classname",
         "Try to identify the class name of an object at address using Run-Time Type Information.",
         (_p("address", str, "Object address to inspect for RTTI metadata."),),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "read_memory",
@@ -807,7 +857,7 @@ for _name, _doc, _specs, _kw in (
             _p("size", int, "Number of bytes to read.", 256, (1, 65536)),
             _p("include_bytes", bool, "Also include an integer byte array alongside hex 'data'.", False, bool),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "read_integer",
@@ -816,7 +866,7 @@ for _name, _doc, _specs, _kw in (
             _p("address", str, "Memory address to read from."),
             _p("type", ReadIntegerType, "Numeric value type to read.", "dword"),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "read_string",
@@ -826,7 +876,7 @@ for _name, _doc, _specs, _kw in (
             _p("max_length", int, "Maximum number of characters to read.", 256, (1, 65536)),
             _p("wide", bool, "Read UTF-16LE wide string instead of ASCII/UTF-8.", False),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "read_pointer_chain",
@@ -835,7 +885,7 @@ for _name, _doc, _specs, _kw in (
             _p("base", str, "Base address where the pointer chain starts."),
             _p("offsets", list[int], "Ordered list of signed byte offsets to dereference.", _EMPTY, _validate_pointer_offsets, field_kw={"max_length": MAX_POINTER_CHAIN_DEPTH}),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "checksum_memory",
@@ -844,7 +894,7 @@ for _name, _doc, _specs, _kw in (
             _p("address", str, "Starting address of the memory region."),
             _p("size", int, "Number of bytes to hash.", _EMPTY, (1, 16777216)),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "get_scan_results",
@@ -856,7 +906,7 @@ for _name, _doc, _specs, _kw in (
             _p("auto_init_limit", int, "Maximum matches to auto-initialize without force_initialize (0 disables limit).", 500000, (0, 5000000)),
             _p("time_budget_ms", int, "Time budget in milliseconds for reading results.", 3000, (100, 10000)),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "poll_mem_scan",
@@ -867,9 +917,9 @@ for _name, _doc, _specs, _kw in (
             _p("auto_init_limit", int, "Maximum matches to auto-initialize without force_initialize.", 500000, (0, 5000000)),
             _p("timeout_ms", int, "Pipe RPC timeout in milliseconds.", 30000),
         ),
-        {"max_retries": 1, "timeout_clamp": (1000, 60000)},
+        {"max_retries": 1, "timeout_clamp": (1000, 60000), "annotations": _ANN_READ_ONLY},
     ),
-    ("cancel_mem_scan", "Safely cancel or release any active or retained MemScan/FoundList without freezing CE.", (), {"max_retries": 1}),
+    ("cancel_mem_scan", "Safely cancel or release any active or retained MemScan/FoundList without freezing CE.", (), {"max_retries": 1, "annotations": _ANN_STATEFUL_IDEMPOTENT}),
     (
         "write_integer",
         "Write a number to memory. Types: byte, word, dword, qword, float, double.",
@@ -878,26 +928,26 @@ for _name, _doc, _specs, _kw in (
             _p("value", int | float, "Numeric value to write."),
             _p("type", WriteIntegerType, "Numeric value type to write.", "dword"),
         ),
-        {},
+        {"annotations": _ANN_WRITE_MEMORY},
     ),
     (
         "write_memory",
         "Write raw bytes to memory.",
         (
             _p("address", str, "Starting memory address to write."),
-            _p("bytes", list[StrictInt], "Non-empty list of byte values (0..255) to write.", _EMPTY, _validate_write_bytes, field_kw={"min_length": 1, "max_length": MAX_WRITE_MEMORY_BYTES}),
+            _p("bytes", list[Annotated[StrictInt, Field(ge=0, le=255)]], "Non-empty list of byte values (0..255) to write.", _EMPTY, _validate_write_bytes, field_kw={"min_length": 1, "max_length": MAX_WRITE_MEMORY_BYTES}),
         ),
-        {},
+        {"annotations": _ANN_WRITE_MEMORY},
     ),
     (
         "write_string",
         "Write a string to memory (ASCII or Wide/UTF-16).",
         (
             _p("address", str, "Target memory address to write."),
-            _p("value", str, "String text to write into target memory.", _EMPTY, _validate_write_string),
+            _p("value", str, "String text to write into target memory.", _EMPTY, _validate_write_string, field_kw={"max_length": MAX_WRITE_STRING_BYTES}),
             _p("wide", bool, "Write UTF-16LE wide string instead of ASCII/UTF-8.", False),
         ),
-        {},
+        {"annotations": _ANN_WRITE_MEMORY},
     ),
     (
         "generate_signature",
@@ -909,7 +959,7 @@ for _name, _doc, _specs, _kw in (
             _p("min_bytes", int, "Minimum starting signature length in bytes.", 8, (4, 64)),
             _p("use_native", bool, "Invoke CE's blocking native getUniqueAOB instead of the budgeted scanner.", False, bool),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "get_memory_regions",
@@ -919,7 +969,7 @@ for _name, _doc, _specs, _kw in (
             _p("protection", str, "Optional protection filter such as '+X', '+W', or '+W-C'.", "", None, omit_falsy=True),
             _p("refresh", bool, "Bypass cached region list and re-enumerate memory regions.", False, bool, omit_falsy=True),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "enum_memory_regions_full",
@@ -928,7 +978,7 @@ for _name, _doc, _specs, _kw in (
             _p("max", int, "Maximum number of memory regions to return.", 500, (1, 5000)),
             _p("refresh", bool, "Bypass cached region list and re-enumerate memory regions.", False, bool, omit_falsy=True),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "disassemble",
@@ -937,13 +987,13 @@ for _name, _doc, _specs, _kw in (
             _p("address", str, "Starting address for disassembly."),
             _p("count", int, "Number of instructions to disassemble.", 20, (1, 1000)),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "get_instruction_info",
         "Get detailed info about a single instruction (size, bytes, opcode).",
         (_p("address", str, "Address of the instruction to inspect."),),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "find_function_boundaries",
@@ -952,7 +1002,7 @@ for _name, _doc, _specs, _kw in (
             _p("address", str, "Address inside the target function."),
             _p("max_search", int, "Maximum bytes to scan backward/forward for prologue and epilogue.", 4096, (0, 1048576)),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "analyze_function",
@@ -962,7 +1012,7 @@ for _name, _doc, _specs, _kw in (
             _p("max_instructions", int, "Maximum instructions to analyze.", 2000, (1, 20000)),
             _p("max_bytes", int, "Maximum function body size in bytes to read.", 0x2000, (0x100, 0x10000)),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "dissect_structure",
@@ -973,16 +1023,16 @@ for _name, _doc, _specs, _kw in (
             _p("max_elements", int, "Maximum number of dissected structure elements to return.", 256, (1, 2000)),
             _p("offset", int, "Zero-based starting element index for pagination.", 0, (0, None)),
         ),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "remove_breakpoint",
         "Remove a breakpoint by its ID.",
         (_p("id", str, "Breakpoint identifier to remove."),),
-        {},
+        {"annotations": _ANN_STATEFUL_IDEMPOTENT},
     ),
-    ("list_breakpoints", "List all active breakpoints.", (), {}),
-    ("clear_all_breakpoints", "Remove ALL breakpoints.", (), {}),
+    ("list_breakpoints", "List all active breakpoints.", (), {"annotations": _ANN_READ_ONLY}),
+    ("clear_all_breakpoints", "Remove ALL breakpoints.", (), {"annotations": _ANN_STATEFUL_IDEMPOTENT}),
     (
         "get_breakpoint_hits",
         "Get hits and auto-retirement state for one breakpoint (or all if None). Set clear=True to flush.",
@@ -992,13 +1042,13 @@ for _name, _doc, _specs, _kw in (
             _p("max_hits", int, "Maximum number of hits to return.", 200, (1, 2000)),
             _p("offset", int, "Zero-based starting hit index for pagination.", 0, (0, None)),
         ),
-        {},
+        {"annotations": _ANN_STATEFUL_MUTATING},
     ),
     (
         "get_physical_address",
         "Translate Virtual Address to Physical Address (requires DBVM).",
         (_p("address", str, "Virtual address to translate to a physical address."),),
-        {},
+        {"annotations": _ANN_READ_ONLY},
     ),
     (
         "start_dbvm_watch",
@@ -1008,7 +1058,7 @@ for _name, _doc, _specs, _kw in (
             _p("mode", DbvmWatchMode, "Watch trigger mode ('r', 'w', 'rw', or 'x').", "w"),
             _p("max_entries", int, "Maximum DBVM log entries to buffer in kernel.", 1000, (1, 100000)),
         ),
-        {},
+        {"annotations": _ANN_STATEFUL_MUTATING},
     ),
     (
         "stop_dbvm_watch",
@@ -1017,7 +1067,7 @@ for _name, _doc, _specs, _kw in (
             _p("address", str, "Virtual address of the active DBVM watch to stop."),
             _p("max_results", int, "Maximum number of watch hits to disassemble and return.", 1000, (1, 10000)),
         ),
-        {},
+        {"annotations": _ANN_STATEFUL_IDEMPOTENT},
     ),
     (
         "poll_dbvm_watch",
@@ -1027,10 +1077,10 @@ for _name, _doc, _specs, _kw in (
             _p("max_results", int, "Maximum number of hits to return.", 1000, (1, 10000)),
             _p("clear", bool, "Clear buffered watch logs after polling.", True),
         ),
-        {},
+        {"annotations": _ANN_STATEFUL_MUTATING},
     ),
-    ("ping", "Check connectivity and get version info.", (), {}),
-    ("cleanup", "Release all breakpoints, DBVM watches and scan objects without reloading CE Lua (keeps AA scripts).", (), {}),
+    ("ping", "Check connectivity and get version info.", (), {"annotations": _ANN_READ_ONLY}),
+    ("cleanup", "Release all breakpoints, DBVM watches and scan objects without reloading CE Lua (keeps AA scripts).", (), {"annotations": _ANN_STATEFUL_IDEMPOTENT}),
 ):
     _reg_simple(_name, _doc, _specs, **_kw)
 
@@ -1100,7 +1150,7 @@ def _eval_lua_cmd(code: str, structured: bool, time_budget_ms: int, max_result_b
     )
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_READ_ONLY)
 def read_pointer(
     address: Annotated[str, Field(description="Base memory address of the pointer.")],
     offsets: Annotated[list[int] | None, Field(max_length=MAX_POINTER_CHAIN_DEPTH, description="Optional list of signed byte offsets for multi-level dereferencing.")] = None,
@@ -1111,7 +1161,7 @@ def read_pointer(
     return format_result(ce_client.send_command("read_pointer", {"address": address}, raw=True))
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_STATEFUL_MUTATING)
 def scan_all(
     value: Annotated[str | int | float, Field(description="Target value or string to search for.")],
     type: Annotated[ScanAllType, Field(description="Value type to scan for.")] = "dword",
@@ -1127,7 +1177,7 @@ def scan_all(
     return format_result(ce_client.send_command("scan_all", params, raw=True))
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_STATEFUL_MUTATING)
 def next_scan(
     value: Annotated[str | int | float | None, Field(description="Target value (omit for changed/unchanged/increased/decreased).")] = None,
     scan_type: Annotated[NextScanType, Field(description="Comparison mode for narrowing active scan results.")] = "exact",
@@ -1150,7 +1200,7 @@ def next_scan(
     return format_result(ce_client.send_command("next_scan", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1, raw=True))
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_STATEFUL_MUTATING)
 def start_mem_scan(
     value: Annotated[str | int | float | None, Field(description="Target value to search for (omit for scan_option='unknown').")] = None,
     type: Annotated[MemScanVarType, Field(description="Cheat Engine variable type to scan.")] = "dword",
@@ -1193,7 +1243,7 @@ def start_mem_scan(
     return format_result(ce_client.send_command("start_mem_scan", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1, raw=True))
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_READ_ONLY)
 def scan_objects(
     mode: Annotated[ScanObjectsMode, Field(description="Object source mode ('table', 'chunked_table', 'foundlist', 'addresses', or 'memory').")] = "table",
     table_address: Annotated[str, Field(description="Base address of the object table (for mode='table').")] = "",
@@ -1267,7 +1317,7 @@ def scan_objects(
     return format_result(ce_client.send_command("scan_objects", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1, raw=True))
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_READ_ONLY)
 def aob_scan(
     pattern: Annotated[str, Field(description="Space-separated hex byte pattern with optional '?'/'??' wildcards.")],
     protection: Annotated[str, Field(description="Memory protection filter (default '+X').")] = "+X",
@@ -1295,7 +1345,7 @@ def aob_scan(
     return format_result(ce_client.send_command("aob_scan", params, timeout_ms=_validate_int_range(timeout_ms, "timeout_ms", 1000, 60000), max_retries=1, raw=True))
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_READ_ONLY)
 def search_string(
     string: Annotated[str, Field(description="Text string to search for in memory.")],
     wide: Annotated[bool, Field(description="Search for UTF-16LE wide string instead of ASCII/UTF-8.")] = False,
@@ -1311,7 +1361,7 @@ def search_string(
     return _window_scan("search_string", {"string": string, "wide": wide}, limit, 1000, start_address, size, max_scan, time_budget_ms, max_windows, timeout_ms)
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_READ_ONLY)
 def find_references(
     address: Annotated[str, Field(description="Target address whose embedded references should be located.")],
     limit: Annotated[int, Field(ge=1, le=1000, description="Maximum references to return.")] = 50,
@@ -1326,7 +1376,7 @@ def find_references(
     return _window_scan("find_references", {"address": address, "protection": "+X"}, limit, 1000, start_address, size, max_scan, time_budget_ms, max_windows, timeout_ms)
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_READ_ONLY)
 def find_call_references(
     function_address: Annotated[str, Field(description="Target function entry address to find CALL instructions to.")],
     start_address: Annotated[str, Field(description="Optional starting address for scan window.")] = "",
@@ -1341,7 +1391,7 @@ def find_call_references(
     return _window_scan("find_call_references", {"address": function_address, "protection": "+X"}, limit, 50, start_address, size, max_scan, time_budget_ms, max_windows, timeout_ms)
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_STATEFUL_MUTATING)
 def set_breakpoint(
     address: Annotated[str, Field(description="Target instruction address for the hardware execution breakpoint.")],
     id: Annotated[str | None, Field(description="Optional custom identifier for this breakpoint.")] = None,
@@ -1360,12 +1410,12 @@ def set_breakpoint(
     return _bp_call("set_breakpoint", address, id, capture_registers, capture_stack, stack_depth, one_shot, max_hits, max_triggers, conditions)
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_STATEFUL_MUTATING)
 def set_data_breakpoint(
     address: Annotated[str, Field(description="Target data address (must be aligned to size).")],
     id: Annotated[str | None, Field(description="Optional custom identifier for this breakpoint.")] = None,
     access_type: Annotated[DataBreakpointAccess, Field(description="Access mode to watch ('r', 'w', or 'rw').")] = "w",
-    size: Annotated[int, Field(ge=1, le=8, description="Watch width in bytes (must be 1, 2, 4, or 8).")] = 4,
+    size: Annotated[Literal[1, 2, 4, 8], Field(description="Watch width in bytes (must be 1, 2, 4, or 8).")] = 4,
     capture_registers: Annotated[bool, Field(description="Capture CPU register state on each matched hit.")] = True,
     capture_stack: Annotated[bool, Field(description="Capture stack words on each matched hit.")] = False,
     stack_depth: Annotated[int, Field(ge=1, le=MAX_BP_STACK_DEPTH, description="Number of stack slots to capture when capture_stack=True.")] = 16,
@@ -1379,7 +1429,7 @@ def set_data_breakpoint(
     return _bp_call("set_data_breakpoint", address, id, capture_registers, capture_stack, stack_depth, one_shot, max_hits, max_triggers, conditions, access_type=access_type, size=size)
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_DESTRUCTIVE_OPEN_EXEC)
 def evaluate_lua(
     code: Annotated[str, Field(description="Lua source code to execute in Cheat Engine.")],
     structured: Annotated[bool, Field(description="Serialize returned Lua tables as structured JSON instead of tostring().")] = False,
@@ -1391,7 +1441,7 @@ def evaluate_lua(
     return format_result(_eval_lua_cmd(code, structured, time_budget_ms, max_result_bytes, raw=True))
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_DESTRUCTIVE_EXEC)
 def auto_assemble(
     script: Annotated[str, Field(description="AutoAssembler script source (required unless disable=True).")] = "",
     id: Annotated[str, Field(description="Identifier used to store/retrieve the script's [DISABLE] metadata.")] = "last",
@@ -1406,7 +1456,7 @@ def auto_assemble(
     return format_result(ce_client.send_command("auto_assemble", params, raw=True))
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_DESTRUCTIVE_OPEN_EXEC)
 def evaluate_lua_file(
     file_path: Annotated[str, Field(description="Local file path inside CE_MCP_ALLOWED_FILE_ROOTS containing Lua code.")],
     encoding: Annotated[str, Field(description="File text encoding or 'auto' for BOM/UTF-8/GB18030 detection.")] = "auto",
@@ -1419,7 +1469,7 @@ def evaluate_lua_file(
     return format_result(_attach_source_metadata(_eval_lua_cmd(code, structured, time_budget_ms, max_result_bytes), resolved_path, used_encoding, len(code)))
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_DESTRUCTIVE_EXEC)
 def auto_assemble_file(
     file_path: Annotated[str, Field(description="Local file path inside CE_MCP_ALLOWED_FILE_ROOTS containing an AutoAssembler script.")],
     encoding: Annotated[str, Field(description="File text encoding or 'auto' for BOM/UTF-8/GB18030 detection.")] = "auto",
@@ -1431,7 +1481,7 @@ def auto_assemble_file(
     return format_result(_attach_source_metadata(result, resolved_path, used_encoding, len(script)))
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_READ_ONLY)
 def status() -> str:
     """Full bridge state: process, architecture, DBK/DBVM, breakpoints, DBVM watches, AA scripts, and scan state."""
     result = ce_client.send_command("status")
@@ -1445,7 +1495,7 @@ def status() -> str:
     return format_result(result)
 
 
-@threaded_tool()
+@threaded_tool(annotations=_ANN_STATEFUL_IDEMPOTENT)
 def disconnect() -> str:
     """Close this MCP server's CE named-pipe handle immediately (normally auto-released after idle timeout)."""
     ce_client.disconnect()
