@@ -1269,6 +1269,154 @@ class ComplianceAndTransportTests(unittest.TestCase):
         self.assertEqual(send.call_args.args[1]["filters"][0]["value2"], "0x7FFFFFFF0000")
         self.assertEqual(send.call_args.args[1]["filters"][1]["max"], "0x200")
 
+    def test_all_52_tools_declare_explicit_tool_annotations(self):
+        tools = asyncio.run(server.mcp.list_tools())
+        self.assertEqual(len(tools), 52)
+        by_name = {t.name: t for t in tools}
+
+        for tool in tools:
+            with self.subTest(tool=tool.name):
+                self.assertIsNotNone(tool.annotations)
+                for flag in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                    val = getattr(tool.annotations, flag)
+                    self.assertIsInstance(val, bool, f"{tool.name}.{flag} must be an explicit bool")
+                self.assertFalse(
+                    tool.annotations.readOnlyHint and tool.annotations.destructiveHint,
+                    f"{tool.name} cannot be both readOnly and destructive",
+                )
+
+        read_only_expected = {
+            "get_process_info", "enum_modules", "get_thread_list", "get_symbol_address",
+            "get_address_info", "get_rtti_classname", "read_memory", "read_integer",
+            "read_string", "read_pointer", "read_pointer_chain", "checksum_memory",
+            "get_scan_results", "poll_mem_scan", "generate_signature", "get_memory_regions",
+            "enum_memory_regions_full", "disassemble", "get_instruction_info",
+            "find_function_boundaries", "analyze_function", "dissect_structure",
+            "list_breakpoints", "get_physical_address", "ping", "status",
+            "scan_objects", "aob_scan", "search_string", "find_references", "find_call_references",
+        }
+        for name in read_only_expected:
+            ann = by_name[name].annotations
+            self.assertTrue(ann.readOnlyHint, f"{name} should have readOnlyHint=True")
+            self.assertFalse(ann.destructiveHint, f"{name} should have destructiveHint=False")
+
+        destructive_expected = {
+            "write_memory", "write_integer", "write_string",
+            "evaluate_lua", "evaluate_lua_file", "auto_assemble", "auto_assemble_file",
+        }
+        for name in destructive_expected:
+            ann = by_name[name].annotations
+            self.assertFalse(ann.readOnlyHint, f"{name} should have readOnlyHint=False")
+            self.assertTrue(ann.destructiveHint, f"{name} should have destructiveHint=True")
+
+    def test_tool_annotations_fallback_for_mcp_lt_1_6_0(self):
+        import importlib.util
+        import types as pytypes
+
+        # 1. ToolAnnotations missing (ImportError fallback -> ToolAnnotations is None)
+        recorded_no_type = []
+
+        def spy_add_tool(fn, annotations=None):
+            recorded_no_type.append((fn.__name__, annotations))
+
+        with patch.object(server, "ToolAnnotations", None), \
+             patch.object(server.mcp, "add_tool", side_effect=spy_add_tool):
+            @server.threaded_tool(annotations=server._ANN_READ_ONLY)
+            def _fallback_no_type() -> str:
+                return "{}"
+
+        self.assertEqual(recorded_no_type, [("_fallback_no_type", None)])
+
+        # 2. Legacy FastMCP.add_tool(fn) without annotations parameter
+        recorded_legacy = []
+
+        def legacy_add_tool(fn):
+            recorded_legacy.append(fn.__name__)
+
+        with patch.object(server.mcp, "add_tool", legacy_add_tool):
+            @server.threaded_tool(annotations=server._ANN_WRITE_MEMORY)
+            def _fallback_legacy_sig() -> str:
+                return "{}"
+
+        self.assertEqual(recorded_legacy, ["_fallback_legacy_sig"])
+
+        # 3. Full module import under simulated mcp < 1.6.0 registers all 52 tools without error
+        legacy_registered = []
+
+        class _LegacyFastMCP:
+            def __init__(self, name):
+                self.name = name
+
+            def add_tool(self, fn):
+                legacy_registered.append(fn.__name__)
+
+        fake_mcp_types = pytypes.ModuleType("mcp.types")
+        fake_fastmcp_mod = pytypes.ModuleType("mcp.server.fastmcp")
+        fake_fastmcp_mod.FastMCP = _LegacyFastMCP
+        fake_fastmcp_server_mod = pytypes.ModuleType("mcp.server.fastmcp.server")
+
+        spec = importlib.util.spec_from_file_location(
+            "_mcp_cheatengine_legacy_test",
+            Path(_MCP_SERVER_DIR) / "mcp_cheatengine.py",
+        )
+        legacy_mod = importlib.util.module_from_spec(spec)
+        with patch.dict(
+            sys.modules,
+            {
+                "mcp.types": fake_mcp_types,
+                "mcp.server.fastmcp": fake_fastmcp_mod,
+                "mcp.server.fastmcp.server": fake_fastmcp_server_mod,
+            },
+        ), patch.object(sys, "platform", "linux"):
+            spec.loader.exec_module(legacy_mod)
+
+        self.assertIsNone(legacy_mod.ToolAnnotations)
+        self.assertEqual(len(legacy_registered), 52)
+
+    def test_tightened_write_and_breakpoint_schemas_and_early_rejection(self):
+        tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
+
+        # 1. Verify emitted JSON schemas
+        wm_bytes = tools["write_memory"].inputSchema["properties"]["bytes"]
+        self.assertEqual(wm_bytes["minItems"], 1)
+        self.assertEqual(wm_bytes["maxItems"], server.MAX_WRITE_MEMORY_BYTES)
+        self.assertEqual(wm_bytes["items"]["minimum"], 0)
+        self.assertEqual(wm_bytes["items"]["maximum"], 255)
+
+        ws_value = tools["write_string"].inputSchema["properties"]["value"]
+        self.assertEqual(ws_value["maxLength"], server.MAX_WRITE_STRING_BYTES)
+
+        bp_size = tools["set_data_breakpoint"].inputSchema["properties"]["size"]
+        self.assertEqual(bp_size["enum"], [1, 2, 4, 8])
+
+        # 2. Verify FastMCP rejects out-of-range inputs BEFORE the tool body or pipe runs
+        invalid_calls = [
+            ("write_memory", {"address": "0x401000", "bytes": [-1, 256]}),
+            ("write_memory", {"address": "0x401000", "bytes": [True]}),
+            ("write_string", {"address": "0x401000", "value": "A" * (server.MAX_WRITE_STRING_BYTES + 1)}),
+            ("set_data_breakpoint", {"address": "0x401000", "size": 3}),
+        ]
+        with patch.object(server.ce_client, "send_command", side_effect=AssertionError("must not reach CE")) as send, \
+             patch.object(server, "_validate_write_bytes", side_effect=AssertionError("must fail in schema")) as v_bytes, \
+             patch.object(server, "_validate_write_string", side_effect=AssertionError("must fail in schema")) as v_str, \
+             patch.object(server, "_validate_data_bp_size", side_effect=AssertionError("must fail in schema")) as v_bp:
+            for tool_name, arguments in invalid_calls:
+                with self.subTest(tool=tool_name, args=list(arguments.keys())):
+                    with self.assertRaises(Exception):
+                        asyncio.run(server.mcp.call_tool(tool_name, arguments))
+            send.assert_not_called()
+            v_bytes.assert_not_called()
+            v_str.assert_not_called()
+            v_bp.assert_not_called()
+
+        # 3. Defense-in-depth runtime validators still reject direct calls and multi-byte UTF-8 overflow
+        with self.assertRaises(ValueError):
+            server._validate_write_bytes([-1, 256])
+        with self.assertRaises(ValueError):
+            server._validate_write_string("\u4e2d" * 22000)  # 22000 chars < 65536, but 66000 UTF-8 bytes > 65536
+        with self.assertRaises(ValueError):
+            server._validate_data_bp_size(3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
